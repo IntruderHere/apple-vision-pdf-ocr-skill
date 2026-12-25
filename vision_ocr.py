@@ -668,13 +668,132 @@ def looks_rotated(blocks):
     return tall / float(len(blocks)) > 0.6
 
 
+_COMPLETE_AMOUNT_RE = re.compile(r'^\d{1,3}(?:[ \u00a0]\d{3})*[,.]\d{2}$')
+_NUM_FRAG_RE = re.compile(r'^[\d \u00a0]+$')
+_DEC_FRAG_RE = re.compile(r'^[,.]\d{2}$')
+
+
+def _fmt_amount(digits_sep):
+    """'2281797,32' → '2 281 797,32'; None when not a valid money amount."""
+    m = re.match(r'^(\d{1,12})([,.])(\d{2})$', digits_sep)
+    if not m:
+        return None
+    whole, sep, frac = m.groups()
+    if whole == '0':
+        return None
+    groups = []
+    while len(whole) > 3:
+        groups.insert(0, whole[-3:])
+        whole = whole[:-3]
+    groups.insert(0, whole)
+    return ' '.join(groups) + sep + frac
+
+
+def repair_split_amounts(lines):
+    """Склеить разорванные при вёрстке/OCR суммы в строках reading_order.
+
+    Реальные сканы: узкие столбцы рвут сумму на несколько строк блока
+    («6 931» / «148,97») или текстовый слой отдаёт её отдельными спанами
+    («228» / «1797» / «,32»). Без склейки сумма не находится поиском и не
+    сверяется с эталоном. Правила консервативные: участвуют только числовые
+    фрагменты, уже целая сумма (`0,00`, `1 234,56`) не поглощается; результат
+    обязан быть корректной денежной записью с двумя знаками после запятой.
+    """
+    out = [line for line in lines]
+    # 1) внутри строки: «228\t1797\t,32» → «2 281 797,32»
+    for li, line in enumerate(out):
+        toks = line.split('\t')
+        i = 0
+        changed = False
+        while i < len(toks):
+            tok = toks[i].strip()
+            if (_NUM_FRAG_RE.match(tok or 'x') and len(re.sub(r'\D', '', tok)) >= 2
+                    and not _COMPLETE_AMOUNT_RE.match(tok)):
+                j = i + 1
+                parts = [tok]
+                while j < len(toks) and _NUM_FRAG_RE.match(toks[j].strip() or 'x'):
+                    t2 = toks[j].strip()
+                    if _COMPLETE_AMOUNT_RE.match(t2):
+                        break
+                    parts.append(t2)
+                    j += 1
+                if j < len(toks) and _DEC_FRAG_RE.match(toks[j].strip() or 'x'):
+                    combined = ''.join(p.replace(' ', '').replace('\u00a0', '')
+                                       for p in parts) + toks[j].strip()
+                    fmt = _fmt_amount(combined)
+                    if fmt:
+                        toks[i:j + 1] = [fmt]
+                        changed = True
+                        i += 1
+                        continue
+            i += 1
+        if changed and i == len(toks):
+            out[li] = '\t'.join(toks)
+    # 2) через перенос строки: последний фрагмент строки + начала следующих
+    li = 0
+    while li < len(out) - 1:
+        toks = out[li].split('\t')
+        idx = None
+        for k in range(len(toks) - 1, -1, -1):
+            t = toks[k].strip()
+            if (_NUM_FRAG_RE.match(t or 'x') and len(re.sub(r'\D', '', t)) >= 4
+                    and not _COMPLETE_AMOUNT_RE.match(t)):
+                idx = k
+                break
+        if idx is None:
+            li += 1
+            continue
+        combined = toks[idx].strip().replace(' ', '').replace('\u00a0', '')
+        consumed = []          # (line_index, token_index)
+        fmt = _fmt_amount(combined) if re.search(r'[,.]\d{2}$', combined) else None
+        nxt = li + 1
+        while not fmt and nxt < len(out) and nxt <= li + 4:
+            nt = out[nxt].split('\t')
+            if not nt:
+                break
+            cand = nt[0].strip()
+            if (not cand or not _NUM_FRAG_RE.match(cand.replace(',', '') or 'x')
+                    and not re.match(r'^[\d \u00a0.,]+$', cand)):
+                break
+            if _COMPLETE_AMOUNT_RE.match(cand) and combined.endswith(','):
+                # например «6 931» + «148,97» — целая сумма завершает склейку
+                fmt = _fmt_amount(combined + cand.replace(' ', '').replace('\u00a0', ''))
+                if fmt:
+                    consumed.append((nxt, 0))
+                break
+            if _COMPLETE_AMOUNT_RE.match(cand):
+                break
+            if not re.match(r'^[\d \u00a0.,]+$', cand):
+                break
+            combined += cand.replace(' ', '').replace('\u00a0', '')
+            consumed.append((nxt, 0))
+            if re.search(r'[,.]\d{2}$', combined):
+                fmt = _fmt_amount(combined)
+                break
+            nxt += 1
+        if fmt and consumed:
+            toks[idx] = fmt
+            out[li] = '\t'.join(toks)
+            for n, _ in consumed:
+                nt = out[n].split('\t')
+                if nt:
+                    del nt[0]
+                    out[n] = '\t'.join(nt)
+            li += 1
+        else:
+            li += 1
+    return out
+
+
 def reading_order(blocks, sep='\t'):
     """Group blocks into visual lines and join them with `sep`.
 
     Vision returns blocks in no useful order — column-major output of a table
     is the default. Upright text: lines top→bottom, cells left→right, joined
     with a tab. Sideways text (a photo rotated 90°): columns are the original
-    lines, read left→right, each column bottom→top.
+    lines, read left→right, each column bottom→top. Split amounts (wrapped in
+    narrow cells or split PDF text spans) are glued back by
+    `repair_split_amounts`.
     """
     if looks_rotated(blocks):
         columns = []
@@ -689,7 +808,7 @@ def reading_order(blocks, sep='\t'):
         for column in columns:
             column.sort(key=lambda b: -b['y'])
             out.append(sep.join(b['text'] for b in column))
-        return out
+        return repair_split_amounts(out)
 
     lines = []
     for b in sorted(blocks, key=lambda b: (-(b['y'] + b['h'] / 2.0), b['x'])):
@@ -703,7 +822,7 @@ def reading_order(blocks, sep='\t'):
     for line in lines:
         line.sort(key=lambda b: b['x'])
         out.append(sep.join(b['text'] for b in line))
-    return out
+    return repair_split_amounts(out)
 
 
 def vision_ocr_lines(cgimage, ordered=True, sep='\t', **kw):

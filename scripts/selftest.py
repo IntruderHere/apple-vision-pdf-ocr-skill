@@ -500,6 +500,19 @@ def main():
                               for _, lines in rcrop for line in lines),
           str(rcrop)[:160])
 
+    # --- 11b. склейка разорванных сумм (reading_order / repair_split_amounts)
+    r1 = vision_ocr.repair_split_amounts(
+        ['ИТОГО\t228\t1797\t,32\t852823,86\t0,00\t313\t4621\t,18'])
+    check('repair_split_amounts: текст-слой 228/1797/,32 → 2 281 797,32',
+          r1 == ['ИТОГО\t2 281 797,32\t852823,86\t0,00\t3 134 621,18'], repr(r1))
+    r2 = vision_ocr.repair_split_amounts(
+        ['0,00\t6 93', 'ИТОГО\t1\t6 931', '148,\t148,97', '97'])
+    check('repair_split_amounts: перенос ячейки 6 931/148,/97 → 6 931 148,97',
+          '6 931 148,97' in '\n'.join(r2), repr(r2))
+    r3 = vision_ocr.repair_split_amounts(['123\t456,78\t0,00\t0,00'])
+    check('repair_split_amounts: соседние целое и сумма не склеиваются',
+          r3 == ['123\t456,78\t0,00\t0,00'], repr(r3))
+
     # --- 12. форматы изображений: png/jpg/webp/bmp/tiff/heic/ico, multi-page
     # TIFF и EXIF Orientation=6 (фото с телефона) через подсказку ориентации
     from PIL import Image as _PILImage
