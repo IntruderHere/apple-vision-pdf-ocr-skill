@@ -2,7 +2,7 @@
 name: apple-vision-pdf-ocr
 display-name: Apple Vision PDF OCR
 description: OCR сканов PDF и картинок через Apple Vision (macOS).
-version: "1.6.0"
+version: "1.7.0"
 author: ivan
 license: MIT
 platforms: [macos]
@@ -15,7 +15,8 @@ related_skills: []
 ## When to Use
 
 - PDF-файлы без текстового слоя (сканы, фотографии документов) — нужно извлечь текст.
-- Отдельные изображения (PNG, JPG, TIFF, HEIC) — нужен OCR русского/английского текста.
+- Отдельные изображения (PNG, JPEG, TIFF, HEIC/HEIF, GIF, BMP, ICO/ICNS, WebP,
+  JP2, PSD, TGA, многостраничный TIFF/GIF) — нужен OCR русского/английского текста.
 - Документы с табличками/сметами/датами словами — Accurate уровень Vision лучше Fast.
 - **Не использовать** для PDF с настоящим текстовым слоем — PyMuPDF вытянет его мгновенно; скрипт сам отличает слой от «мусорного» (см. ниже) и такие страницы пропустит.
 
@@ -49,7 +50,12 @@ Python 3, например `/Library/Frameworks/Python.framework/Versions/3.13/b
    собираются из видимых спанов по их bbox (а не в порядке контент-стрима, где
    таблица идёт снизу вверх колонками), пробелы нормализованы (NBSP → обычный),
    клетки строки склеены табом.
-5. Картинки: ImageIO напрямую, PIL — только fallback для экзотических форматов.
+5. Картинки: ImageIO по содержимому (PNG, JPEG, TIFF, HEIC/HEIF, GIF, BMP,
+   ICO/ICNS, WebP, JP2, PSD, TGA…), PIL — fallback для форматов, которые ImageIO
+   не открыл. У иконок (ICO/ICNS/CUR) берётся крупнейший кадр (16×16 ничего не
+   читает), у многостраничного TIFF/GIF читаются все кадры (`--pages` 1-based,
+   как у PDF). EXIF Orientation фото с телефона передаётся Vision подсказкой
+   ориентации (`_frame_blocks`), без поворота битмапа.
 
 ## Порядок чтения
 
@@ -356,8 +362,10 @@ python3 /path/to/this/skill/scripts/selftest.py --keep # оставить обр
 `vision_table_row` (и отказ на `--page 0`), `table_columns` (строку ИТОГО по
 сходимости сумм, названия колонок из шапки, перевёрнутую на 180° страницу,
 разворот наклона 1.2°), `vision_tables` (структурная таблица 4×7, swift или
-откат), страницу с `/Rotate 270` (ориентация и `crop_ocr`), чистку чисел и
-контрольные суммы ИНН/ОГРН/СНИЛС (`repair_requisites`) и JSON-режим CLI.
+откат), страницу с `/Rotate 270` (ориентация и `crop_ocr`), форматы изображений
+(png/jpg/bmp/tif/webp/heic/ico), многостраничный TIFF и EXIF Orientation=6,
+чистку чисел и контрольные суммы ИНН/ОГРН/СНИЛС (`repair_requisites`) и
+JSON-режим CLI.
 
 Когда чинишь разбор таблицы, добавляй проверку на **смысл**, а не только на итог: строка
 ИТОГО сходится и при пустом названии колонок, и при неверной ориентации. Фильтр по
@@ -384,14 +392,16 @@ python3 /path/to/this/skill/scripts/eval_accuracy.py
 ```
 
 Библиотека: `ocr_pdf(path)`, `ocr_pdf_pages(path)` (по страницам: `text` / `blocks` /
-`error`), `ocr_image(path)`, `vision_page(path, idx, dpi=250)`,
+`error`), `ocr_image(path, pages=None)` (все кадры multi-page TIFF/GIF),
+`image_blocks(path, page=0)`, `image_frame_count(path)`, `vision_page(path, idx, dpi=250)`,
 `vision_blocks(cgimage, languages=None, custom_words=None, auto_detect_language=False, orientation=1)`,
 `page_blocks(path, page, dpi=250, rotate=0)`, `region_blocks(sub, path, page)`,
 `reading_order(blocks)`, `crop_ocr(...)`,
 `pdf_page_cgimage(...)`, `pdf_region_cgimage(...)`,
 `normalize_ocr_text(text)`, `fix_decimal_commas(text)`, `fix_number_token(token)`,
 `check_inn/check_ogrn/check_snils/check_requisite`, `repair_requisites(path, page)`.
-CLI: `--pages` (1-based), `--force-ocr`, `--json`, `--raw`, `--workers`, `--dpi`,
+CLI: `--pages` (1-based, страницы PDF и кадры изображений), `--force-ocr`,
+`--json`, `--raw`, `--workers`, `--dpi`,
 `--custom-words`, `--auto-lang`, `--normalize`.
 
 Структурные таблицы (Swift Vision `RecognizeDocumentsRequest`, откат на `table_columns`):

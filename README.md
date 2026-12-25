@@ -35,7 +35,10 @@ joined by a tab.
   with an orientation hint instead (`vision_blocks(..., orientation=1|3|6|8)`), tries both ±180° hints
   and keeps the cleaner read (box coords mapped back). On 13 real cofinancing scans: visually verified
   amounts 31/36 → 35/36, garbage tokens across the corpus 30 → 8.
-- **Images** — PNG/JPG/TIFF/HEIC via ImageIO; PIL only as a fallback for exotic formats.
+- **Images** — any raster format ImageIO decodes by content: PNG, JPEG, TIFF (multi-page),
+  HEIC/HEIF, GIF, BMP, ICO/ICNS (largest frame is used), WebP, JP2, PSD, TGA, with Pillow as a
+  fallback for formats ImageIO refuses. EXIF orientation (phone photos) is passed to Vision as an
+  orientation hint without resampling; multi-page TIFF/GIF frames are selectable with `--pages`.
 - **Reading order** — blocks are grouped into visual lines by bbox overlap, sorted top→bottom, cells joined
   with a tab; text-layer pages go through the same path. `--raw` keeps Vision's own order for debugging.
 - **Sideways pages** — a photo rotated by 90° is detected from block geometry and turned upright before OCR.
@@ -53,7 +56,7 @@ joined by a tab.
   falls back to `table_columns.py` when Swift or the API is unavailable (`--engine swift|columns`).
 - **Accuracy eval** — `scripts/eval_accuracy.py` measures CER and number exact-match across dpi on generated
   fixtures; `--manifest real.json` runs your own scanned PDFs against reference text.
-- **CLI** — `--pages 1-5,9`, `--force-ocr`, `--json` (per-page text, or blocks with bboxes and confidence),
+- **CLI** — `--pages 1-5,9` (PDF pages and image frames), `--force-ocr`, `--json` (per-page text, or blocks with bboxes and confidence),
   `--raw`, `--workers`, `--dpi`. One bad file no longer aborts a batch, and files are dispatched by content,
   not by extension.
 - **Self-test** — `scripts/selftest.py` generates its own fixtures (text PDF, scan, invisible-stamp scan,
@@ -205,7 +208,10 @@ python3 scripts/selftest.py --keep  # keep the generated fixtures and print thei
   подсказку ориентации (`vision_blocks(..., orientation=1|3|6|8)`), пробует обе ±180° и берёт вариант
   чище (координаты переворачиваются обратно). На 13 реальных сканах софинансирования: визуально
   подтверждённые суммы 31/36 → 35/36, мусорные токены по корпусу 30 → 8.
-- **Картинки** — PNG/JPG/TIFF/HEIC через ImageIO; PIL только как fallback для экзотических форматов.
+- **Картинки** — любой растровый формат, который декодирует ImageIO по содержимому: PNG, JPEG, TIFF
+  (многостраничный), HEIC/HEIF, GIF, BMP, ICO/ICNS (берётся крупнейший кадр), WebP, JP2, PSD, TGA;
+  Pillow — fallback для форматов, которые ImageIO не открыл. EXIF-ориентация фото передаётся Vision
+  подсказкой ориентации без ресемплинга; кадры многостраничного TIFF/GIF выбираются через `--pages`.
 - **Порядок чтения** — блоки собираются в визуальные строки по перекрытию bbox, сортируются сверху вниз,
   клетки склеиваются табом; страницы с текстовым слоем идут тем же путём. `--raw` оставляет порядок Vision
   для отладки.
@@ -225,7 +231,7 @@ python3 scripts/selftest.py --keep  # keep the generated fixtures and print thei
   без Swift или пустом результате автоматически откатывается на `table_columns.py` (`--engine swift|columns`).
 - **Метрика точности** — `scripts/eval_accuracy.py` считает CER и точность чисел по dpi на синтетических
   образцах; `--manifest real.json` прогоняет ваши сканы против эталонного текста.
-- **CLI** — `--pages 1-5,9`, `--force-ocr`, `--json` (текст по страницам либо блоки с bbox и confidence),
+- **CLI** — `--pages 1-5,9` (страницы PDF и кадры изображений), `--force-ocr`, `--json` (текст по страницам либо блоки с bbox и confidence),
   `--raw`, `--workers`, `--dpi`. Битый файл больше не обрывает пакет, а тип файла определяется по
   содержимому, а не по расширению.
 - **Самопроверка** — `scripts/selftest.py` сам строит образцы (текстовый PDF, скан, скан с невидимой

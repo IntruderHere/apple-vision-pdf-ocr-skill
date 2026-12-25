@@ -10,7 +10,11 @@ Usage:
 - PDF: a page goes to Vision unless it has a *readable* text layer: the layer
   must be visible (not render-mode-3 / white watermark text, as EDMS and
   signature services add) and cover a non-trivial share of the page.
-- Images (png/jpg/jpeg/tif/tiff): Apple Vision OCR directly.
+- Images: PNG, JPEG, TIFF (multi-page), HEIC/HEIF, GIF, BMP, ICO/ICNS (largest
+  frame), WebP, JP2, PSD, TGA... decoded by ImageIO by content, Pillow fallback;
+  EXIF orientation is applied via a Vision orientation hint (no resampling).
+  `--pages` selects frames of a multi-page TIFF/GIF (1-based).
+- `--pages` is 1-based for PDF pages and image frames.
 - Output: text in reading order — blocks of one visual line are joined by a
   tab, lines run top to bottom. '--- page N ---' markers for PDFs, per-page
   '[OCR ERROR ...]' markers on failure.
@@ -1082,24 +1086,140 @@ def _image_cgimage_via_pil(path):
             pass
 
 
-def image_blocks(path, min_confidence=0.0, **kw):
-    """Vision blocks of a raster image (png/jpg/tiff/heic/...)."""
+_ICON_UTIS = ('com.microsoft.ico', 'com.apple.icns', 'public.icns')
+_EXIF_TO_CCW = {1: 0, 8: 90, 3: 180, 6: 270}
+
+
+def _image_frames_via_pil(path):
+    """Frames of an image via Pillow (fallback): [(cgimage, exif_orientation)]."""
+    from PIL import Image, ImageSequence
+    import tempfile
+    frames = []
+    with Image.open(path) as im:
+        ori = 1
+        try:
+            ori = int(im.getexif().get(0x0112, 1) or 1)
+        except Exception:
+            pass
+        if im.format == 'ICO':
+            try:
+                sizes = im.ico.sizes()
+                im.size = max(sizes, key=lambda s: s[0] * s[1])
+            except Exception:
+                pass
+        for frame in ImageSequence.Iterator(im):
+            rgb = frame.convert('RGB')
+            fd, tmp = tempfile.mkstemp(suffix='.png')
+            os.close(fd)
+            rgb.save(tmp, 'PNG')
+            try:
+                img = _cgimage_from_png(tmp)
+            finally:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+            if img is not None:
+                frames.append((img, ori))
+    return frames
+
+
+def _image_frames(path):
+    """Frames of an image file: [(cgimage, exif_orientation)].
+
+    Anything ImageIO decodes works by content, not extension: PNG, JPEG, TIFF
+    (multi-page), HEIC/HEIF, GIF, BMP, ICO/ICNS, WebP, JP2, PSD, TGA... For
+    icons (.ico/.icns) the largest-size frame is chosen (small 16x16 icons read
+    nothing); multi-page TIFF/GIF keep every frame. Formats ImageIO refuses
+    (e.g. exotic PSD/TGA, CUR) fall back to Pillow.
+    """
     import Quartz
+    frames = []
     with _pool_scope():
         url = Quartz.CFURLCreateWithFileSystemPath(
             None, os.path.abspath(path), Quartz.kCFURLPOSIXPathStyle, False)
         src = Quartz.CGImageSourceCreateWithURL(url, None)
-        img = Quartz.CGImageSourceCreateImageAtIndex(src, 0, None) if src else None
-        if img is None:
-            img = _image_cgimage_via_pil(path)
-        if img is None:
-            raise RuntimeError(f'cannot read image: {path}')
-        return ocr_upright(img, min_confidence=min_confidence, **kw)
+        if src:
+            uti = str(Quartz.CGImageSourceGetType(src) or '')
+            count = int(Quartz.CGImageSourceGetCount(src))
+            entries = []
+            for i in range(count):
+                img = Quartz.CGImageSourceCreateImageAtIndex(src, i, None)
+                if img is None:
+                    continue
+                ori = 1
+                try:
+                    props = Quartz.CGImageSourceCopyPropertiesAtIndex(src, i, None)
+                    if props:
+                        ori = int(props.get('Orientation', 1) or 1)
+                except Exception:
+                    ori = 1
+                area = int(Quartz.CGImageGetWidth(img)) * int(Quartz.CGImageGetHeight(img))
+                entries.append((area, img, ori))
+            if entries:
+                if uti in _ICON_UTIS or (len(entries) > 1 and
+                                         path.lower().endswith(('.ico', '.icns', '.cur'))):
+                    frames = [(max(entries, key=lambda e: e[0])[1],
+                               max(entries, key=lambda e: e[0])[2])]
+                else:
+                    frames = [(img, ori) for _, img, ori in entries]
+    if not frames:
+        frames = _image_frames_via_pil(path)
+    return frames
 
 
-def ocr_image(path, **kw):
-    """OCR a raster image file (png/jpg/tiff/...) via Apple Vision."""
-    return '\n'.join(reading_order(image_blocks(path, **kw)))
+def _frame_blocks(img, orientation, min_confidence=0.0, **kw):
+    """OCR one image frame, honoring its EXIF orientation via a Vision hint."""
+    ccw = _EXIF_TO_CCW.get(orientation, 0)
+    if ccw:
+        return _oriented_best(img, ccw, min_confidence=min_confidence, **kw)
+    return ocr_upright(img, min_confidence=min_confidence, **kw)
+
+
+def image_frame_count(path):
+    """Number of OCR-able frames in an image file."""
+    return len(_image_frames(path))
+
+
+def image_blocks(path, min_confidence=0.0, page=0, **kw):
+    """Vision blocks of one raster-image frame (png/jpg/tiff/heic/ico/webp...).
+
+    `page` is a 0-based frame index for multi-page TIFF/GIF (first by default).
+    """
+    frames = _image_frames(path)
+    if not frames:
+        raise RuntimeError(f'cannot read image: {path}')
+    if page < 0 or page >= len(frames):
+        raise ValueError(f'frame {page + 1} does not exist: the image has '
+                         f'{len(frames)} frame(s)')
+    img, ori = frames[page]
+    with _pool_scope():
+        return _frame_blocks(img, ori, min_confidence=min_confidence, **kw)
+
+
+def ocr_image(path, pages=None, min_confidence=0.0, **kw):
+    """OCR a raster image file (png/jpg/tiff/heic/ico/webp/gif/...).
+
+    All frames of a multi-page TIFF/GIF are read (1-based `pages` spec like
+    PDFs, e.g. '1-2'); a single-frame image returns plain text. Icons pick the
+    largest frame, EXIF orientation is honored via Vision orientation hints.
+    """
+    frames = _image_frames(path)
+    if not frames:
+        raise RuntimeError(f'cannot read image: {path}')
+    selected = (_parse_pages(pages, len(frames)) if pages is not None
+                else set(range(1, len(frames) + 1)))
+    if not selected:
+        raise ValueError(f'--pages selects no frames (image has {len(frames)})')
+    out = []
+    multi = len(frames) > 1
+    with _pool_scope():
+        for idx in sorted(selected):
+            img, ori = frames[idx - 1]
+            blocks = _frame_blocks(img, ori, min_confidence=min_confidence, **kw)
+            body = '\n'.join(reading_order(blocks))
+            out.append(f'--- page {idx} ---\n{body}' if multi else body)
+    return '\n\n'.join(out)
 
 
 # ------------------------------------------------------------------- CLI ---
@@ -1186,19 +1306,30 @@ def main():
                     print('\n\n'.join(rendered))
                     print()
             else:
-                blocks = image_blocks(f, **vkw)
-                if args.pages and not args.json:
-                    print(f'note: --pages is a PDF option, ignored for {f}', file=sys.stderr)
+                n_frames = image_frame_count(f)
+                selected = (_parse_pages(args.pages, n_frames) if args.pages
+                            else set(range(1, n_frames + 1)))
+                if not selected:
+                    raise ValueError(f'--pages selects no frames '
+                                     f'(image has {n_frames})')
+                all_blocks = [(idx, image_blocks(f, page=idx - 1, **vkw))
+                              for idx in sorted(selected)]
                 if args.json:
-                    payload.append({'file': f, 'pages': [{'page': 1, 'blocks': blocks}]})
+                    payload.append({'file': f, 'pages': [
+                        {'page': idx, 'blocks': blocks}
+                        for idx, blocks in all_blocks]})
                 else:
-                    text = '\n'.join([b['text'] for b in blocks] if args.raw
-                                     else reading_order(blocks))
-                    if args.normalize:
-                        text = normalize_ocr_text(text)
+                    multi = n_frames > 1
+                    parts = []
+                    for idx, blocks in all_blocks:
+                        text = '\n'.join([b['text'] for b in blocks] if args.raw
+                                         else reading_order(blocks))
+                        if args.normalize:
+                            text = normalize_ocr_text(text)
+                        parts.append(f'--- page {idx} ---\n{text}' if multi else text)
                     if len(args.files) > 1:
                         print(f'=== FILE: {f} ===')
-                    print(text)
+                    print('\n\n'.join(parts))
                     print()
         except Exception as e:  # keep going: one bad file must not kill the batch
             message = f'ERROR {f}: {e}'

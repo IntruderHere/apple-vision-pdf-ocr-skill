@@ -499,6 +499,78 @@ def main():
                               for _, lines in rcrop for line in lines),
           str(rcrop)[:160])
 
+    # --- 12. форматы изображений: png/jpg/webp/bmp/tiff/heic/ico, multi-page
+    # TIFF и EXIF Orientation=6 (фото с телефона) через подсказку ориентации
+    from PIL import Image as _PILImage
+    pages_img = {}
+    for key, txt in (('one', 'Договор поставки номер семнадцать'),
+                     ('two', 'Приложение номер два к договору')):
+        bd = fitz.open()
+        bpage = bd.new_page(width=700, height=300)
+        bpage.insert_font(fontname='F1', fontfile=font)
+        bpage.insert_text((40, 90), txt, fontname='F1', fontsize=20)
+        bpage.insert_text((40, 150), 'Сумма 1 234 567,89 руб', fontname='F1', fontsize=16)
+        png = os.path.join(outdir, f'img_{key}.png')
+        bd.load_page(0).get_pixmap(dpi=200, alpha=False).save(png)
+        bd.close()
+        pages_img[key] = png
+    im_one = _PILImage.open(pages_img['one']).convert('RGB')
+    im_two = _PILImage.open(pages_img['two']).convert('RGB')
+    img_dir = os.path.join(outdir, 'imgfmt')
+    os.makedirs(img_dir, exist_ok=True)
+    im_one.save(os.path.join(img_dir, 'a.png'))
+    im_one.save(os.path.join(img_dir, 'a.jpg'), quality=92)
+    im_one.save(os.path.join(img_dir, 'a.bmp'))
+    im_one.save(os.path.join(img_dir, 'a.tif'))
+    try:
+        im_one.save(os.path.join(img_dir, 'a.webp'))
+    except Exception:
+        pass
+    im_one.save(os.path.join(img_dir, 'multi.tiff'), save_all=True,
+                append_images=[im_two])
+    im_one.resize((256, 128)).save(os.path.join(img_dir, 'a.ico'),
+                                   sizes=[(16, 16), (256, 128)])
+    try:
+        subprocess.run(['sips', '-s', 'format', 'heic', pages_img['one'],
+                        '--out', os.path.join(img_dir, 'a.heic')],
+                       capture_output=True, timeout=60)
+    except Exception:
+        pass
+    exif = _PILImage.Exif()
+    exif[0x0112] = 6
+    im_one.rotate(-90, expand=True).save(os.path.join(img_dir, 'exif6.jpg'),
+                                         exif=exif, quality=92)
+
+    for name in ('a.png', 'a.jpg', 'a.bmp', 'a.tif', 'a.webp', 'a.heic'):
+        p = os.path.join(img_dir, name)
+        if not os.path.exists(p):
+            continue
+        try:
+            txt = vision_ocr.ocr_image(p)
+        except Exception as exc:                 # noqa: BLE001
+            txt = f'ERR {exc}'
+        check(f'изображение {name}: текст и сумма распознаны',
+              'Договор поставки' in txt and '1 234 567,89' in txt,
+              txt[:80].replace('\n', ' / '))
+    ico_path = os.path.join(img_dir, 'a.ico')
+    ico_blocks = vision_ocr.image_blocks(ico_path)
+    ico_text = '\n'.join(b['text'] for b in ico_blocks).lower()
+    check('ICO: берётся крупнейший кадр, текст читается',
+          bool(ico_blocks) and 'договор поставки' in ico_text,
+          str([b['text'][:30] for b in ico_blocks])[:90])
+    multi_path = os.path.join(img_dir, 'multi.tiff')
+    multi_txt = vision_ocr.ocr_image(multi_path)
+    check('многостраничный TIFF: оба кадра и маркеры страниц',
+          vision_ocr.image_frame_count(multi_path) == 2
+          and '--- page 1 ---' in multi_txt and '--- page 2 ---' in multi_txt
+          and 'Договор поставки' in multi_txt
+          and 'Приложение номер два' in multi_txt,
+          multi_txt[:120].replace('\n', ' / '))
+    exif_txt = vision_ocr.ocr_image(os.path.join(img_dir, 'exif6.jpg'))
+    check('EXIF Orientation=6 (повёрнутое фото): текст и сумма верно',
+          'Договор поставки' in exif_txt and '1 234 567,89' in exif_txt,
+          exif_txt[:100].replace('\n', ' / '))
+
     if args.keep:
         print(f'\nfixtures: {outdir}')
     else:
