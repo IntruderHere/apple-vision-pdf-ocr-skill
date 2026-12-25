@@ -585,7 +585,7 @@ def _blocks_penalty(blocks):
     """
     if not blocks:
         return (10 ** 6, 10 ** 6)
-    text = '\n'.join(reading_order(blocks, _repair=False))
+    text = '\n'.join(reading_order(blocks, _repair=False, _fix_company=False))
     garbage = len(_GARBAGE_RE.findall(text))
     low = sum(1 for b in blocks if b['confidence'] < 0.5)
     return (garbage, low)
@@ -959,7 +959,7 @@ def _merge_split_amount_blocks(blocks):
     return vpass(working)
 
 
-def reading_order(blocks, sep='\t', _repair=True):
+def reading_order(blocks, sep='\t', _repair=True, _fix_company=True):
     """Group blocks into visual lines and join them with `sep`.
 
     Vision returns blocks in no useful order — column-major output of a table
@@ -984,6 +984,8 @@ def reading_order(blocks, sep='\t', _repair=True):
         for column in columns:
             column.sort(key=lambda b: -b['y'])
             out.append(sep.join(b['text'] for b in column))
+        if _fix_company:
+            out = [fix_company_prefixes(x) for x in out]
         return out
 
     lines = []
@@ -998,6 +1000,8 @@ def reading_order(blocks, sep='\t', _repair=True):
     for line in lines:
         line.sort(key=lambda b: b['x'])
         out.append(sep.join(b['text'] for b in line))
+    if _fix_company:
+        out = [fix_company_prefixes(x) for x in out]
     return out
 
 
@@ -1120,6 +1124,24 @@ def crop_ocr(path, page_index, needle, det_dpi=300, dpi=800, pad=25,
 # "746 703,08") with confidence 1.0, so confidence cannot flag it. These helpers
 # clean the frequent artifacts and validate requisites by their checksums — a
 # checksum failure is the only signal of a wrong read that needs no ground truth.
+_COMPANY_PREFIX_RE = re.compile(r'(?<![\wА-Яа-яЁё])[0OОo]{3}(?![\wА-Яа-яЁё])')
+
+
+def fix_company_prefixes(text):
+    """`0O0`, `0О0`, `0ОO` → `ООО` (company prefix misread by OCR).
+
+    Only standalone 3-char tokens mixing zero(s) with letter O/o/О are
+    rewritten (at least one of each): pure `000` inside numbers/amounts
+    (`8 000 000,00`) and normal codes stay untouched.
+    """
+    def repl(m):
+        token = m.group(0)
+        if '0' in token and any(ch in 'ОOо' for ch in token):
+            return 'ООО'
+        return token
+    return _COMPANY_PREFIX_RE.sub(repl, text)
+
+
 _DECIMAL_DOT_GROUPED = re.compile(
     r'(?<![\d.])(\d{1,3}(?:[ \u00a0]\d{3})+)\.(\d{2})(?![\d.])')
 _DECIMAL_DOT_BARE = re.compile(
@@ -1163,6 +1185,7 @@ def normalize_ocr_text(text):
     Applied by `--normalize`; do not rewrite the original digits otherwise.
     """
     text = _SPACE_VARIANTS.sub(' ', text.replace('\r\n', '\n').replace('\r', '\n'))
+    text = fix_company_prefixes(text)
     text = _NO_RE.sub('№ ', text)
     text = re.sub(r'№ {2,}', '№ ', text)
     return fix_decimal_commas(text)

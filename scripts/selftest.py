@@ -530,6 +530,11 @@ def main():
     check('fix_decimal_commas: версии/пункты не тронуты',
           vision_ocr.fix_decimal_commas('версия 1.10, п. 3.10, раздел 12.05') ==
           'версия 1.10, п. 3.10, раздел 12.05')
+    check('fix_company_prefixes: 0O0/0О0/0ОO → ООО, суммы не тронуты',
+          vision_ocr.fix_company_prefixes('0O0 «KHC» 0О0 «ГК» 0ОO «MTC» 8 000 000,00 000 «ГК»')
+          == 'ООО «KHC» ООО «ГК» ООО «MTC» 8 000 000,00 000 «ГК»')
+    check('normalize_ocr_text чинит префикс ООО',
+          'ООО «ГК»' in vision_ocr.normalize_ocr_text('0О0 «ГК» 746 703.08'))
     check('ОГРН/СНИЛС контрольные суммы',
           vision_ocr.check_ogrn('1027700132195') is True
           and vision_ocr.check_ogrn('1027700132196') is False
