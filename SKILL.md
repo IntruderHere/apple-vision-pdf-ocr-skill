@@ -2,7 +2,7 @@
 name: apple-vision-pdf-ocr
 display-name: Apple Vision PDF OCR
 description: OCR сканов PDF и картинок через Apple Vision (macOS).
-version: "1.9.6"
+version: "1.9.7"
 author: ivan
 license: MIT
 platforms: [macos]
@@ -58,9 +58,14 @@ Python 3, например `/Library/Frameworks/Python.framework/Versions/3.13/b
 5. Картинки: ImageIO по содержимому (PNG, JPEG, TIFF, HEIC/HEIF, GIF, BMP,
    ICO/ICNS, WebP, JP2, PSD, TGA…), PIL — fallback для форматов, которые ImageIO
    не открыл. У иконок (ICO/ICNS/CUR) берётся крупнейший кадр (16×16 ничего не
-   читает), у многостраничного TIFF/GIF читаются все кадры (`--timeout 180` — watchdog на файл (зависший Vision-воркер убивается и повторяется; `0` отключает), `--version`; `--pages` 1-based,
+   читает), у многостраничного TIFF/GIF читаются все кадры (`--pages` 1-based,
    как у PDF). EXIF Orientation фото с телефона передаётся Vision подсказкой
    ориентации (`_frame_blocks`), без поворота битмапа.
+6. **CLI watchdog и версия.** `--timeout SEC` (по умолчанию 180 с на файл,
+   `0` отключает) запускает обработку каждого файла в дочернем процессе: зависший
+   воркер Vision убивается, один раз повторяется, затем отдаётся ошибка (в JSON —
+   `error`, rc=1). `--version` печатает версию. `--normalize`/`--raw` действуют
+   только на текстовый вывод; с `--json` CLI предупреждает, что они игнорируются.
 
 ## Порядок чтения
 
@@ -524,6 +529,11 @@ python3 /path/to/this/skill/scripts/selftest.py --keep # оставить обр
 суммы). Селфтест обязан утверждать и имена колонок из шапки, и `deg` на перевёрнутой
 на 180° копии той же фикстуры.
 
+`selftest.py` перезапускает себя дочерним процессом под родительским таймаутом
+(`VISION_SELFTEST_TIMEOUT`, по умолчанию 180 с; при дедлоке Vision родитель убивает
+воркер и выходит с кодом 124). Не отключайте эту обёртку в CI; в CI также идут
+`py_compile` и `ruff check`.
+
 CLI-проверки (`vision_ocr.py --json`, `vision_table_row.py`, `table_columns.py`,
 `vision_tables.py`) в `selftest.py` вынесены в `run_cli_checks()` и запускаются
 отдельной фазой `--phase cli` **до** первого вызова Vision в родителе: если
@@ -559,7 +569,7 @@ python3 /path/to/this/skill/scripts/eval_accuracy.py
 `check_inn/check_ogrn/check_snils/check_requisite`, `repair_requisites(path, page)`.
 CLI: `--pages` (1-based, страницы PDF и кадры изображений), `--force-ocr`,
 `--json`, `--raw`, `--workers`, `--dpi`,
-`--custom-words`, `--auto-lang`, `--normalize`.
+`--custom-words`, `--auto-lang`, `--normalize`, `--timeout`, `--version`.
 
 Структурные таблицы (Swift Vision `RecognizeDocumentsRequest`, откат на `table_columns`):
 `python3 /path/to/this/skill/scripts/vision_tables.py report.pdf --page 3`

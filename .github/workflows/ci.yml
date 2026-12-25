@@ -19,10 +19,11 @@ jobs:
           python3 -m pip install -r requirements.txt
       - name: Syntax check
         run: python3 -m py_compile vision_ocr.py scripts/*.py
-      - name: Lint (ruff)
+      - name: Lint (ruff + mypy)
         run: |
-          python3 -m pip install ruff
-          python3 -m ruff check vision_ocr.py scripts/*.py
+          python3 -m pip install ruff mypy
+          python3 -m ruff check vision_ocr.py vision_text.py vision_layout.py scripts/*.py
+          python3 -m mypy --ignore-missing-imports --allow-untyped-defs --allow-untyped-calls vision_text.py vision_layout.py
       - name: Version
         run: python3 vision_ocr.py --version
       - name: Self-test (watchdog wrapper)

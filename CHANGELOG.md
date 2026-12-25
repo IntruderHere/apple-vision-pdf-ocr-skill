@@ -1,11 +1,11 @@
 # Changelog
 
-## v1.9.6 — 2026-12-25
+## v1.9.7 — 2026-12-25
 
 - CLI watchdog `--timeout SEC` (default 180, `0` disables): each input file runs in a child
   process; a hung Apple Vision call (`VNRecognizeTextRequest` semaphore deadlock) is killed,
   retried once, then reported as a per-file error instead of hanging the batch.
-- `--version` (`vision_ocr.py 1.9.6`, `__version__` constant).
+- `--version` (`vision_ocr.py 1.9.7`, `__version__` constant).
 - `_estimate_row_slope()` samples at most 140 blocks, bounding the O(n²·61) skew search on
   very dense pages.
 - `vision_tables.py --engine swift`: explicit warning when `RecognizeDocumentsRequest`

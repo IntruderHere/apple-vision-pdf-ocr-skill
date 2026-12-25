@@ -203,7 +203,7 @@ def run_cli_checks(paths, outdir):
     ver = subprocess.run([sys.executable, cli, '--version'],
                          capture_output=True, text=True, timeout=30)
     check('CLI: --version печатает версию', ver.returncode == 0
-          and '1.9.6' in ver.stdout and 'Traceback' not in ver.stderr,
+          and '1.9.7' in ver.stdout and 'Traceback' not in ver.stderr,
           (ver.stdout or ver.stderr).strip())
     tiny = subprocess.run([sys.executable, cli, paths['scan_pdf'],
                            '--timeout', '0.001', '--json'],

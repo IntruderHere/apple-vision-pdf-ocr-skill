@@ -1,7 +1,7 @@
 # Apple Vision PDF OCR — a skill for agents (macOS only)
 
 A skill that teaches an AI agent to extract text from scanned PDFs and images with Apple Vision, plus a
-standalone script (`vision_ocr.py`) you can call directly. Current version: **v1.9.6** (see `CHANGELOG.md`).
+standalone script (`vision_ocr.py`) you can call directly. Current version: **v1.9.7** (see `CHANGELOG.md`).
 It works with any agent that can read `SKILL.md`
 and run shell commands; the only hard requirement is macOS.
 
@@ -181,7 +181,9 @@ python3 scripts/selftest.py --keep  # keep the generated fixtures and print thei
 | File | Description |
 |---|---|
 | `SKILL.md` | The skill itself: strategy, pyobjc pitfalls, reading order, form-header playbook, verification |
-| `vision_ocr.py` | CLI + library (`ocr_pdf`, `ocr_pdf_pages`, `vision_blocks`, `page_blocks`, `region_blocks`, `reading_order`, `crop_ocr`, `pdf_page_cgimage`, `pdf_region_cgimage`) |
+| `vision_ocr.py` | CLI + library (`ocr_pdf`, `ocr_pdf_pages`, `vision_blocks`, `page_blocks`, `region_blocks`, `crop_ocr`, `pdf_page_cgimage`, `pdf_region_cgimage`); re-exports the layout/text API |
+| `vision_layout.py` | Reading order, geometry-aware split-amount gluing, row-skew deskew |
+| `vision_text.py` | Normalization (`fix_decimal_commas`, `fix_company_prefixes`, `normalize_ocr_text`) and INN/OGRN/SNILS checksum validators |
 | `scripts/vision_table_row.py` | One table row by label: `render_page`, `ocr_bboxes`, `--json` |
 | `scripts/table_columns.py` | Matrix table: columns by x-coordinate, skew measurement and rotation, header binding, ИТОГО row by sums |
 | `scripts/vision_tables.py` | Structured tables via Swift Vision `RecognizeDocumentsRequest`; falls back to `table_columns.py` |
@@ -210,7 +212,7 @@ python3 scripts/selftest.py --keep  # keep the generated fixtures and print thei
 
 ## Русский
 
-Текущая версия: **v1.9.6** (см. `CHANGELOG.md`).
+Текущая версия: **v1.9.7** (см. `CHANGELOG.md`).
 
 ### Что делает
 
@@ -385,7 +387,9 @@ python3 scripts/selftest.py --keep  # оставить сгенерирован�
 | Файл | Описание |
 |---|---|
 | `SKILL.md` | Сам скилл: стратегия, подводные камни pyobjc, порядок чтения, шапка бланков, верификация |
-| `vision_ocr.py` | CLI + библиотека (`ocr_pdf`, `ocr_pdf_pages`, `vision_blocks`, `page_blocks`, `region_blocks`, `reading_order`, `crop_ocr`, `pdf_page_cgimage`, `pdf_region_cgimage`) |
+| `vision_ocr.py` | CLI + библиотека (`ocr_pdf`, `ocr_pdf_pages`, `vision_blocks`, `page_blocks`, `region_blocks`, `crop_ocr`, `pdf_page_cgimage`, `pdf_region_cgimage`); реэкспортирует layout/text API |
+| `vision_layout.py` | Порядок чтения, склейка разорванных сумм по геометрии, deskew наклона строк |
+| `vision_text.py` | Нормализация (`fix_decimal_commas`, `fix_company_prefixes`, `normalize_ocr_text`) и проверки ИНН/ОГРН/СНИЛС по контрольным суммам |
 | `scripts/vision_table_row.py` | Одна строка таблицы по метке: `render_page`, `ocr_bboxes`, `--json` |
 | `scripts/table_columns.py` | Матричная таблица: столбцы по x-координате, измерение и разворот наклона, привязка шапки, строка ИТОГО по суммам |
 | `scripts/vision_tables.py` | Структурные таблицы через Swift Vision `RecognizeDocumentsRequest`, откат на `table_columns.py` |

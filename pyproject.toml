@@ -1,6 +1,6 @@
 [project]
 name = "apple-vision-pdf-ocr-skill"
-version = "1.9.6"
+version = "1.9.7"
 description = "Apple Vision OCR for PDFs, images and video frames (macOS skill + CLI)"
 readme = "README.md"
 license = { text = "MIT" }
@@ -20,3 +20,8 @@ target-version = "py39"
 [tool.ruff.lint]
 select = ["E", "F", "W", "B"]
 ignore = ["E501", "B008"]
+
+[tool.mypy]
+ignore_missing_imports = true
+allow_untyped_defs = true
+allow_untyped_calls = true
