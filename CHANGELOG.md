@@ -2,20 +2,37 @@
 
 ## v1.9.8 — 2026-12-25
 
+- Skill renamed to `av-ocr`; SKILL name/display-name, local paths, README (RU/EN),
+  pyproject, clone URLs and cache directory (`~/.cache/av-ocr`) updated.
+- GitHub repository renamed to `IntruderHere/av-ocr-skill`; only tag/release `v1.4.1`
+  is kept as the historical baseline.
+
+## v1.9.7 — 2026-12-25
+
+- Tech debt: split `vision_ocr.py` into `vision_ocr.py` (CLI/render/Vision/PDF/images),
+  `vision_layout.py` (reading order, amount gluing, deskew) and `vision_text.py`
+  (normalization, INN/OGRN/SNILS checks); public API remains in `vision_ocr`.
+- `ruff check` clean; `mypy` passes on the new modules; CI runs ruff + mypy + selftest.
+- README/SKILL module map and files table updated (RU/EN); duplicates/logs cleaned.
+
+## v1.9.6 — 2026-12-25
+
+- Ruff-clean code and ruff step in CI (unused imports, ambiguous loop vars, chained
+  exceptions); version bump across SKILL/README/CHANGELOG/pyproject/`__version__`.
+
+## v1.9.5 — 2026-12-25
+
 - CLI watchdog `--timeout SEC` (default 180, `0` disables): each input file runs in a child
   process; a hung Apple Vision call (`VNRecognizeTextRequest` semaphore deadlock) is killed,
   retried once, then reported as a per-file error instead of hanging the batch.
-- `--version` (`vision_ocr.py 1.9.8`, `__version__` constant).
-- `_estimate_row_slope()` samples at most 140 blocks, bounding the O(n²·61) skew search on
-  very dense pages.
+- `--version` (`__version__`); note when `--normalize/--raw` are ignored with `--json`.
+- `_estimate_row_slope()` samples at most 140 blocks, bounding dense-page skew search.
 - `vision_tables.py --engine swift`: explicit warning when `RecognizeDocumentsRequest`
   returns zero tables (rotated/dense scans; use `--engine auto|columns`).
-- Repository hygiene: removed committed `st_*.log`; `.gitignore` ignores `*.log`; added
-  `requirements.txt`, `pyproject.toml`, `CHANGELOG.md`, GitHub Actions CI (`selftest` on macOS).
-- README/SKILL brought in sync: corrected 150 dpi/eval wording, garbage 76 → 0 after the
-  company-prefix fix, removed obsolete 180° limitation, documented `--timeout`/deskew.
-- `selftest.py` runs itself under a parent timeout (`VISION_SELFTEST_TIMEOUT`, default 180 s;
-  exit 124 if Vision deadlocks) and has +2 checks (watchdog kill/JSON error, `--version`) → 81 PASS.
+- Repository hygiene: removed committed `st_*.log` from current tree and history; `.gitignore`
+  adds `*.log`; added `requirements.txt`, `pyproject.toml`, `CHANGELOG.md`, GitHub Actions CI.
+- `selftest.py` re-execs under a parent timeout (`VISION_SELFTEST_TIMEOUT`, default 180 s;
+  exit 124 on deadlock); +2 checks -> 81 PASS.
 
 ## v1.9.4
 

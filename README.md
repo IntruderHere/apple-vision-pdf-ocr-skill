@@ -1,7 +1,7 @@
 # AV OCR — a skill for agents (macOS only)
 
-A skill that teaches an AI agent to extract text from scanned PDFs and images with Apple Vision, plus a
-standalone script (`vision_ocr.py`) you can call directly. Current version: **v1.9.8** (see `CHANGELOG.md`).
+A skill that teaches an AI agent to extract text from scanned PDFs, images and video frames with Apple Vision,
+plus a standalone script (`vision_ocr.py`) you can call directly. Current version: **v1.9.8** (see `CHANGELOG.md`).
 It works with any agent that can read `SKILL.md`
 and run shell commands; the only hard requirement is macOS.
 
@@ -192,7 +192,9 @@ python3 scripts/selftest.py --keep  # keep the generated fixtures and print thei
 | `scripts/vision_tables.swift` | The Swift helper (compiled to `~/.cache/av-ocr/vision_tables_bin` on first use) |
 | `scripts/eval_accuracy.py` | Accuracy harness: CER and number exact-match by dpi on fixtures or real scans (`--manifest`) |
 | `scripts/make_test_scan.py` | Writes the three base fixtures (text PDF, PNG, scan PDF) |
-| `scripts/selftest.py` | Full self-test on generated fixtures |
+| `scripts/selftest.py` | Full self-test on generated fixtures (81 checks, watchdog-wrapped) |
+| `requirements.txt`, `pyproject.toml` | Pinned runtime dependencies and ruff/mypy config |
+| `CHANGELOG.md`, `.github/workflows/ci.yml` | Version history and CI (py_compile + ruff + mypy + selftest) |
 | `references/upd.md` | Universal transfer document (УПД): key fields, totals line, how to verify sums |
 | `references/scan-table-columns.md` | Scanned matrix tables: rotations, skew, header binding, multi-page continuations |
 | `references/large-diagram-ocr.md` | Huge raster diagrams (family trees, org charts): per-shape OCR at 3×, links from 1 px lines |
@@ -398,7 +400,9 @@ python3 scripts/selftest.py --keep  # оставить сгенерирован�
 | `scripts/vision_tables.swift` | Swift-обёртка (компилируется в `~/.cache/av-ocr/vision_tables_bin` при первом вызове) |
 | `scripts/eval_accuracy.py` | Метрика качества: CER и точность чисел по dpi на образцах или реальных сканах (`--manifest`) |
 | `scripts/make_test_scan.py` | Пишет три базовых образца (текстовый PDF, PNG, PDF-скан) |
-| `scripts/selftest.py` | Полная самопроверка на сгенерированных образцах |
+| `scripts/selftest.py` | Полная самопроверка на сгенерированных образцах (81 проверка, с watchdog) |
+| `requirements.txt`, `pyproject.toml` | Зафиксированные зависимости и конфиг ruff/mypy |
+| `CHANGELOG.md`, `.github/workflows/ci.yml` | История версий и CI (py_compile + ruff + mypy + selftest) |
 | `references/upd.md` | УПД: ключевые поля, строка итогов, как проверять суммы |
 | `references/scan-table-columns.md` | Матричные таблицы на сканах: повороты, наклон, шапка, продолжения на других страницах |
 | `references/large-diagram-ocr.md` | Огромные растровые схемы (родословные, оргструктуры): OCR по элементу при 3×, связи по линиям 1 px |
