@@ -597,3 +597,5 @@ CLI: `--pages` (1-based, страницы PDF и кадры изображени
 таблицы) — `references/scan-table-columns.md`.
 Огромные схемы (родословные, оргструктуры): разбор по заливкам/линиям и выдача
 структурированного текста — `references/large-diagram-ocr.md`.
+
+Код разделён на модули: `vision_ocr.py` (CLI/рендер/Vision/OCR PDF и картинок), `vision_layout.py` (reading order, склейка сумм, deskew), `vision_text.py` (нормализация текста и проверки реквизитов). Публичный API остаётся в `vision_ocr`.
