@@ -13,9 +13,11 @@
     python3 scripts/eval_accuracy.py --manifest real.json
 """
 import argparse
+import collections
 import json
 import os
 import random
+import re
 import shutil
 import sys
 import tempfile
@@ -75,7 +77,7 @@ def _scan_pdf(outdir, name, doc, dpi=200):
     return pdf
 
 
-def build_synthetic(outdir):
+def build_synthetic(outdir, scan_dpi=200):
     """Три эталонных образца: проза, плотная таблица сумм, реквизиты."""
     font = _font()
     random.seed(11)
@@ -99,7 +101,7 @@ def build_synthetic(outdir):
         page.insert_text((40, y), line, fontname='F1', fontsize=10)
         y += 18
     expected = '\n'.join(lines)
-    pdf = _scan_pdf(outdir, 'prose', doc)
+    pdf = _scan_pdf(outdir, 'prose', doc, dpi=scan_dpi)
     doc.close()
     items.append({'name': 'проза 10pt', 'pdf': pdf, 'expected': expected,
                   'numbers': []})
@@ -118,7 +120,7 @@ def build_synthetic(outdir):
         page.insert_text((330, y), left, fontname='F1', fontsize=8)
         page.insert_text((480, y), right, fontname='F1', fontsize=8)
         y += 12
-    pdf = _scan_pdf(outdir, 'numbers', doc)
+    pdf = _scan_pdf(outdir, 'numbers', doc, dpi=scan_dpi)
     doc.close()
     items.append({'name': 'таблица 8pt', 'pdf': pdf, 'expected': '',
                   'numbers': nums})
@@ -135,7 +137,7 @@ def build_synthetic(outdir):
         page.insert_text((40, y), label, fontname='F1', fontsize=11)
         page.insert_text((220, y), value, fontname='F1', fontsize=11)
         y += 28
-    pdf = _scan_pdf(outdir, 'form', doc)
+    pdf = _scan_pdf(outdir, 'form', doc, dpi=scan_dpi)
     doc.close()
     items.append({'name': 'реквизиты', 'pdf': pdf, 'expected': '',
                   'numbers': [v for _, v in rows if not v.startswith('0445')]})
@@ -143,7 +145,36 @@ def build_synthetic(outdir):
 
 
 def _ocr_text(pdf, dpi):
-    return vision_ocr.ocr_pdf(pdf, dpi=dpi, force_ocr=True)
+    """OCR text without page markers — CER compares against page text only."""
+    chunks = []
+    for _no, kind, payload in vision_ocr.ocr_pdf_pages(
+            pdf, dpi=dpi, force_ocr=True):
+        if kind == 'text':
+            chunks.append(payload)
+        elif kind == 'blocks':
+            chunks.append('\n'.join(vision_ocr.reading_order(payload)))
+    return '\n'.join(chunks)
+
+
+_NUM_TOKEN = re.compile(
+    r'(?<![\d.,-])-?(?:\d{1,3}(?:[ \u00a0]\d{3})+|\d+)(?:[.,]\d{1,2})?(?![\d])')
+
+
+def _amount_tokens(text):
+    """Normalised amount tokens (multiset) — substring match is not exact."""
+    out = collections.Counter()
+    for m in _NUM_TOKEN.finditer(text):
+        s = m.group(0).replace(' ', '').replace('\u00a0', '')
+        if s.count(',') + s.count('.') > 1:
+            continue
+        out[s.replace(',', '.')] += 1
+    return out
+
+
+def _exact_numbers(expected, ocr_text):
+    exp = _amount_tokens(' '.join(expected))
+    got = _amount_tokens(ocr_text)
+    return sum(min(n, got.get(k, 0)) for k, n in exp.items())
 
 
 def evaluate(items, dpis):
@@ -151,12 +182,12 @@ def evaluate(items, dpis):
     for item in items:
         row = {'name': item['name'], 'results': []}
         for dpi in dpis:
-            text = _flat(_ocr_text(item['pdf'], dpi))
+            raw = _ocr_text(item['pdf'], dpi)
             entry = {'dpi': dpi}
             if item.get('expected'):
-                entry['cer'] = round(100.0 * cer(item['expected'], text), 2)
+                entry['cer'] = round(100.0 * cer(item['expected'], raw), 2)
             if item.get('numbers'):
-                exact = sum(1 for n in item['numbers'] if _flat(n) in text)
+                exact = _exact_numbers(item['numbers'], raw)
                 entry['numbers_exact'] = exact
                 entry['numbers_total'] = len(item['numbers'])
                 entry['numbers_pct'] = round(100.0 * exact / len(item['numbers']), 1)
@@ -169,7 +200,13 @@ def load_manifest(path):
     items = []
     with open(path, encoding='utf-8') as fh:
         entries = json.load(fh)
-    for entry in entries:
+    if not isinstance(entries, list):
+        raise ValueError('--manifest must contain a JSON list of entries')
+    for i, entry in enumerate(entries):
+        if not isinstance(entry, dict) or not entry.get('pdf'):
+            raise ValueError(f'--manifest entry {i} has no "pdf" field')
+        if not os.path.exists(entry['pdf']):
+            raise ValueError(f'--manifest entry {i}: no such file {entry["pdf"]!r}')
         text = entry.get('text', '')
         if entry.get('text_file'):
             with open(entry['text_file'], encoding='utf-8') as fh:
@@ -187,11 +224,31 @@ def main():
     ap.add_argument('--json', action='store_true')
     ap.add_argument('--keep', action='store_true')
     a = ap.parse_args()
-    dpis = [int(d) for d in a.dpi.split(',') if d.strip()]
+    try:
+        dpis = [int(d) for d in a.dpi.split(',') if d.strip()]
+    except ValueError:
+        ap.error(f'--dpi expects comma-separated integers, got {a.dpi!r}')
+    if not dpis or any(d <= 0 for d in dpis):
+        ap.error('--dpi must contain positive integers')
     outdir = tempfile.mkdtemp(prefix='ocr_eval_')
     try:
-        items = load_manifest(a.manifest) if a.manifest else build_synthetic(outdir)
-        results = evaluate(items, dpis)
+        if a.manifest:
+            try:
+                items = load_manifest(a.manifest)
+            except (OSError, ValueError, json.JSONDecodeError) as exc:
+                ap.error(f'--manifest: {exc}')
+            results = evaluate(items, dpis)
+        else:
+            results = []
+            for dpi in dpis:
+                sub = os.path.join(outdir, f'dpi_{dpi}')
+                os.makedirs(sub, exist_ok=True)
+                items = build_synthetic(sub, scan_dpi=dpi)
+                part = evaluate(items, [dpi])
+                if not results:
+                    results = [{'name': r['name'], 'results': []} for r in part]
+                for dst, src in zip(results, part):
+                    dst['results'].extend(src['results'])
     finally:
         if a.keep:
             print(f'fixtures: {outdir}', file=sys.stderr)

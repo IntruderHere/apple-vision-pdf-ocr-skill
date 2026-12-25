@@ -39,10 +39,12 @@ joined by a tab.
   `00°0`-style garbage tokens (dense `0,00` table cells), the page is re-read once with a 180°
   orientation hint and the cleaner result wins (boxes mapped back). On 72 real reports (24.12.2026):
   garbage tokens 76 → 5, one amount lost at 250 dpi restored.
-- **Split amounts glued** — amounts torn apart by narrow table cells or PDF text spans
-  («6 931» / «148,97», «228» / «1797» / «,32») are reassembled in reading order into proper
-  `6 931 148,97` / `2 281 797,32`; conservative (complete amounts like `0,00` are never absorbed).
-  On the 24.12.2026 corpus this found the last two missing reference amounts (ЮУрГУ, СПбГУ).
+- **Split amounts glued by geometry** — amounts torn apart by narrow table cells or PDF text
+  spans («6 931» / «148,97», «228» / «1797» / «,32») are reassembled from block bboxes only:
+  same-line spans with a tiny x-gap (a fragment must already carry a space grouping or 4+ digits)
+  or one column with a line gap; the result must be a valid money amount. Separate cells stay
+  separate (`12 / 34 / ,00` are not glued). On the 24.12.2026 corpus this found the last two
+  missing reference amounts (ЮУрГУ, СПбГУ).
 - **Images** — any raster format ImageIO decodes by content: PNG, JPEG, TIFF (multi-page),
   HEIC/HEIF, GIF, BMP, ICO/ICNS (largest frame is used), WebP, JP2, PSD, TGA, with Pillow as a
   fallback for formats ImageIO refuses. EXIF orientation (phone photos) is passed to Vision as an
@@ -226,11 +228,12 @@ python3 scripts/selftest.py --keep  # keep the generated fixtures and print thei
   мусорные токены `00°0` (плотные таблицы из `0,00`), страница перечитывается один раз с подсказкой
   ориентации 180°, побеждает вариант чище (координаты переворачиваются обратно). Замер на 72
   реальных отчётах (24.12.2026): мусорных токенов 76 → 5, возвращена сумма, потерянная на 250 dpi.
-- **Склейка разорванных сумм** — суммы, разорванные узкими ячейками таблиц или спанами
-  текстового слоя ПДФ («6 931» / «148,97», «228» / «1797» / «,32»), склеиваются в порядке чтения
-  обратно в корректную запись `6 931 148,97` / `2 281 797,32`; правила консервативные — целые
-  суммы (`0,00`) не поглощаются. На корпусе 24.12.2026 это нашло две последние эталонные суммы
-  (ЮУрГУ, СПбГУ).
+- **Склейка разорванных сумм по геометрии** — суммы, разорванные узкими ячейками или спанами
+  текстового слоя («6 931» / «148,97», «228» / «1797» / «,32»), склеиваются только по bbox:
+  соседние спаны строки с минимальным x-зазором (фрагмент уже должен иметь разрядный пробел
+  или 4+ цифры) либо один столбец с межстрочным зазором; результат обязан быть денежной записью.
+  Разные ячейки не склеиваются (`12 / 34 / ,00` остаются раздельными). На корпусе 24.12.2026
+  это нашло две последние эталонные суммы (ЮУрГУ, СПбГУ).
 - **Картинки** — любой растровый формат, который декодирует ImageIO по содержимому: PNG, JPEG, TIFF
   (многостраничный), HEIC/HEIF, GIF, BMP, ICO/ICNS (берётся крупнейший кадр), WebP, JP2, PSD, TGA;
   Pillow — fallback для форматов, которые ImageIO не открыл. EXIF-ориентация фото передаётся Vision

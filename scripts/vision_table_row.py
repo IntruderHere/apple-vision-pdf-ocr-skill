@@ -63,7 +63,7 @@ def main():
                     help='1-based page number (default 1)')
     ap.add_argument('--label', required=True,
                     help='label text identifying the row (substring, case-insensitive)')
-    ap.add_argument('--dpi', type=int, default=200)
+    ap.add_argument('--dpi', type=int, default=250)
     ap.add_argument('--band', type=float, default=None,
                     help='y-band half-width, normalized (default: 0.6 of label height)')
     ap.add_argument('--json', action='store_true',
@@ -72,6 +72,8 @@ def main():
 
     if a.page < 1:
         sys.exit(f'--page is 1-based: page 1 is the first page, got {a.page}')
+    if a.dpi <= 0:
+        sys.exit(f'--dpi must be > 0, got {a.dpi}')
     try:
         blocks = ocr_bboxes(render_page(a.path, a.page - 1, a.dpi))
     except Exception as e:  # noqa: BLE001 — CLI must not dump a traceback

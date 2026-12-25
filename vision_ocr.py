@@ -37,6 +37,15 @@ from contextlib import contextmanager
 
 import fitz
 
+# MuPDF prints parse warnings to C-level stdout, which breaks `--json`
+# (stdout must be pure JSON). Collect them via API instead of letting them
+# leak into the stream.
+try:
+    fitz.TOOLS.mupdf_display_errors(False)
+    fitz.TOOLS.mupdf_display_warnings(False)
+except Exception:  # pragma: no cover - older PyMuPDF
+    pass
+
 try:
     from objc import autorelease_pool as _autorelease_pool
 except Exception:  # pragma: no cover - pyobjc is required at runtime only
@@ -133,8 +142,9 @@ def _text_layer_status(page):
     except Exception:
         spans = None
     if not spans:
-        text = page.get_text('text').strip()
-        return len(text), (0.5 if text else 0.0)
+        # Cannot inspect visibility (old PyMuPDF / broken page): do not trust
+        # the layer — OCR will run, preserving the stamp filter.
+        return 0, 0.0
     visible_chars = 0
     area = 0.0
     for sp in spans:
@@ -273,6 +283,7 @@ def _display_to_raw_box(box, rot):
     return min(xs), min(ys), max(xs), max(ys)
 
 
+@_scoped
 def pdf_page_cgimage(path, page_index, dpi=DEFAULT_DPI, tmpdir=None):
     """CGImage of one PDF page: Quartz render, PyMuPDF+PNG fallback.
 
@@ -283,11 +294,13 @@ def pdf_page_cgimage(path, page_index, dpi=DEFAULT_DPI, tmpdir=None):
     The caller keeps the reference alive; the public entry points hold one
     autorelease pool per call.
 
-    /Rotate is honored: Quartz `CGContextDrawPDFPage` ignores it, so the raw
-    render is rotated clockwise by the page angle afterwards (pixel-identical
-    to the fitz fallback and to how viewers display the page). Scanned forms
-    stored as portrait + /Rotate 270 used to come out sideways, which made
-    `ocr_upright()` turn them the wrong way and garble numeric cells.
+    Returns the RAW CGImage of the unrotated page: `/Rotate` is NOT applied
+    here (Quartz `CGContextDrawPDFPage` ignores it). Orientation is handled
+    downstream by `page_blocks()` via a Vision orientation hint, without
+    resampling the bitmap: rotating the bitmap blurs thin zeros into `00°0` on
+    scanned forms stored as portrait + /Rotate 270. The fitz fallback below is
+    likewise the raw page (fitz does apply /Rotate by default, so its pixmap
+    is only a fallback when Quartz cannot even parse the page).
     """
     import Quartz
     try:
@@ -317,6 +330,7 @@ def pdf_page_cgimage(path, page_index, dpi=DEFAULT_DPI, tmpdir=None):
         return _pdf_page_cgimage_fitz(path, page_index, dpi, tmpdir)
 
 
+@_scoped
 def pdf_region_cgimage(path, page_index, box, dpi=800, pad_px=0, raw=False):
     """Render just `box` (normalised, origin bottom-left) of a PDF page.
 
@@ -366,15 +380,35 @@ def pdf_region_cgimage(path, page_index, box, dpi=800, pad_px=0, raw=False):
             if turned:
                 return turned
         return img
-    except Exception:
-        return _pdf_region_cgimage_fitz(path, page_index, box, dpi, pad_px)
+    except Exception as exc:
+        print(f'note: Quartz region render failed ({exc}); using PyMuPDF fallback',
+              file=sys.stderr)
+        return _pdf_region_cgimage_fitz(path, page_index, box, dpi, pad_px,
+                                        raw=raw)
 
 
-def _pdf_region_cgimage_fitz(path, page_index, box, dpi=800, pad_px=0):
-    """Fallback region render via PyMuPDF (used when Quartz cannot read the page)."""
-    x0, y0, x1, y1 = box
+def _pdf_region_cgimage_fitz(path, page_index, box, dpi=800, pad_px=0, raw=False):
+    """Fallback region render via PyMuPDF (used when Quartz cannot read the page).
+
+    `raw=True` renders from the unrotated page and maps the displayed box to
+    the raw canvas (same contract as the Quartz path): callers hand the strip
+    to `region_blocks(..., orientation hint for /Rotate)`, so a display-rotated
+    bitmap would be rotated twice.
+    """
     with fitz.open(path) as doc:
+        if doc.needs_pass:
+            raise RuntimeError('PDF is encrypted')
+        if page_index < 0 or page_index >= doc.page_count:
+            raise ValueError(
+                f'page {page_index + 1} does not exist: the document has '
+                f'{doc.page_count} page(s)')
         page = doc.load_page(page_index)
+        rot = int(page.rotation) % 360
+        box_use = box
+        if raw and rot:
+            box_use = _display_to_raw_box(box, rot)
+            page.set_rotation(0)
+        x0, y0, x1, y1 = box_use
         rect = page.rect
         pad_pt = pad_px * 72.0 / dpi
         clip = fitz.Rect(
@@ -432,6 +466,7 @@ _VISION_LOCK = threading.Lock()
 
 
 # ------------------------------------------------------------------ OCR ---
+@_scoped
 def vision_blocks(cgimage, min_confidence=0.0, languages=None,
                   custom_words=None, auto_detect_language=False, orientation=1):
     """Vision OCR with geometry: one dict per text block.
@@ -472,7 +507,7 @@ def vision_blocks(cgimage, min_confidence=0.0, languages=None,
         try:
             conf = float(cands[0].confidence())
         except Exception:
-            conf = 1.0
+            conf = 0.0          # unknown must not look maximally trustworthy
         if conf < min_confidence:
             continue
         b = obs.boundingBox()
@@ -493,9 +528,6 @@ _GARBAGE_RE = re.compile(r'00°0|0[°ОО]0|0О0|ООО,|(?<!\d)ОО0(?!\d)')
 # display (8 = left/90°, 3 = down/180°, 6 = right/270°).
 _ORI_CCW = {0: 1, 90: 8, 180: 3, 270: 6}
 _ORI_CCW_FLIPPED = {0: 3, 90: 6, 180: 1, 270: 8}
-_ROT_CACHE = {}
-
-
 def _flip180_blocks(blocks):
     """Bring bboxes from a 180°-flipped orientation frame back to base frame."""
     out = []
@@ -508,22 +540,38 @@ def _flip180_blocks(blocks):
 
 
 def _blocks_penalty(blocks):
-    """Lower is better: OCR garbage tokens weigh more than low confidence."""
+    """Lexicographic score (is better when smaller): garbage, then low confidence.
+
+    Garbage tokens (`00°0` etc.) always outrank confidence: a cleaner read must
+    never be traded for one that avoids low-confidence blocks by inventing
+    garbage, and low-confidence blocks alone must not trigger a re-read.
+    """
     if not blocks:
-        return 10 ** 6
-    text = '\n'.join(reading_order(blocks))
+        return (10 ** 6, 10 ** 6)
+    text = '\n'.join(reading_order(blocks, _repair=False))
     garbage = len(_GARBAGE_RE.findall(text))
     low = sum(1 for b in blocks if b['confidence'] < 0.5)
-    return garbage * 10 + low
+    return (garbage, low)
+
+
+@functools.lru_cache(maxsize=512)
+def _read_rotation_cached(path, mtime_ns, size, page_index):
+    with fitz.open(path) as doc:
+        return int(doc.load_page(page_index).rotation) % 360
 
 
 def _path_rotation(path, page_index):
-    """Page /Rotate (fitz view, same value as Quartz CGPDFPageGetRotationAngle)."""
-    key = (os.path.abspath(path), page_index)
-    if key not in _ROT_CACHE:
-        with fitz.open(path) as doc:
-            _ROT_CACHE[key] = int(doc.load_page(page_index).rotation) % 360
-    return _ROT_CACHE[key]
+    """Page /Rotate (fitz view, same value as Quartz CGPDFPageGetRotationAngle).
+
+    LRU-cached by (path, mtime, size, page): a replaced file or an unlimited
+    number of processed documents no longer poisons the cache.
+    """
+    ap = os.path.abspath(path)
+    try:
+        st = os.stat(ap)
+        return _read_rotation_cached(ap, st.st_mtime_ns, st.st_size, page_index)
+    except OSError:
+        return 0
 
 
 def _oriented_best(img, ccw, **kw):
@@ -550,11 +598,11 @@ def _upright_rescue(img, blocks, **kw):
     """Re-read an upright page with a 180° hint when the base read has garbage.
 
     On real scanned forms Vision's default orientation turns rows of `0,00`
-    into `00°0`; the flipped hint reads the same cells cleanly (measured on
-    the 72 reports of 24.12.2026: 40+ garbage tokens -> single digits). Only
-    one extra pass, and only for pages that actually produced garbage tokens.
+    into `00°0`; the flipped hint reads the same cells cleanly. Only garbage
+    triggers the extra pass, and the candidate is accepted only when its
+    (garbage, low-confidence) score is lexicographically better.
     """
-    if not blocks or _blocks_penalty(blocks) < 10:
+    if not blocks or _blocks_penalty(blocks)[0] == 0:
         return blocks
     alt = _flip180_blocks(vision_blocks(img, orientation=3, **kw))
     if alt and _blocks_penalty(alt) < _blocks_penalty(blocks):
@@ -562,6 +610,7 @@ def _upright_rescue(img, blocks, **kw):
     return blocks
 
 
+@_scoped
 def page_blocks(path, page_index, dpi=DEFAULT_DPI, rotate=0, **kw):
     """Vision blocks of a PDF page in the displayed (viewer) coordinate space.
 
@@ -572,6 +621,8 @@ def page_blocks(path, page_index, dpi=DEFAULT_DPI, rotate=0, **kw):
     Upright pages whose base read produced garbage tokens are re-read with the
     180° hint (`_upright_rescue`) and the cleaner result wins.
     """
+    if int(rotate or 0) % 90:
+        raise ValueError(f'rotate must be a multiple of 90, got {rotate!r}')
     img = pdf_page_cgimage(path, page_index, dpi)
     ccw = ((360 - _path_rotation(path, page_index)) % 360 + int(rotate or 0)) % 360
     if ccw == 0:
@@ -588,6 +639,7 @@ def region_blocks(sub, path, page_index, **kw):
     return _oriented_best(sub, ccw, **kw)
 
 
+@_scoped
 def rotated_cgimage(cgimage, degrees):
     """Rotate a CGImage by any angle (counter-clockwise), expanding the canvas."""
     import math
@@ -681,9 +733,10 @@ def looks_rotated(blocks):
     return tall / float(len(blocks)) > 0.6
 
 
-_COMPLETE_AMOUNT_RE = re.compile(r'^\d{1,3}(?:[ \u00a0]\d{3})*[,.]\d{2}$')
-_NUM_FRAG_RE = re.compile(r'^[\d \u00a0]+$')
-_DEC_FRAG_RE = re.compile(r'^[,.]\d{2}$')
+_COMPLETE_AMOUNT_RE = re.compile(r'^\d{1,3}(?:[ \u00a0]\d{3})*[.,]\d{2}$')
+_NUM_FRAG_RE = re.compile(r'^[\d \u00a0.,]+$')
+_DEC_FRAG_RE = re.compile(r'^[.,]\d{2}$')
+_INT_FRAG_RE = re.compile(r'^[\d \u00a0]+$')
 
 
 def _fmt_amount(digits_sep):
@@ -702,112 +755,185 @@ def _fmt_amount(digits_sep):
     return ' '.join(groups) + sep + frac
 
 
-def repair_split_amounts(lines):
-    """Склеить разорванные при вёрстке/OCR суммы в строках reading_order.
+def _digits_compact(t):
+    return t.strip().replace(' ', '').replace('\u00a0', '')
 
-    Реальные сканы: узкие столбцы рвут сумму на несколько строк блока
-    («6 931» / «148,97») или текстовый слой отдаёт её отдельными спанами
-    («228» / «1797» / «,32»). Без склейки сумма не находится поиском и не
-    сверяется с эталоном. Правила консервативные: участвуют только числовые
-    фрагменты, уже целая сумма (`0,00`, `1 234,56`) не поглощается; результат
-    обязан быть корректной денежной записью с двумя знаками после запятой.
+
+def _has_digit(t):
+    return any(ch.isdigit() for ch in t)
+
+
+def _merge_split_amount_blocks(blocks):
+    """Geometry-aware gluing of amounts torn by layout/OCR.
+
+    Real forms: narrow cells wrap an amount onto adjacent lines (blocks
+    «6 931» above «148,97», same x-column, tiny vertical gap), and PDF text
+    layers emit separate spans inside one cell («228» «1797» «,32», tiny x-gap).
+    Gluing is done on block geometry, never on bare `\t` text: two separate
+    numeric cells are only merged when their boxes touch (gap <= 0.35 line
+    height) and at least one fragment already carries a space grouping or a
+    4+ digit group (impossible inside one 3-digit thousand group); vertical
+    chains require same-column boxes with a line-size gap and a fragment that
+    already carries a space grouping, and the result must be a valid amount.
+    Complete amounts (`0,00`, `1 234,56`) are never absorbed into each other.
     """
-    out = [line for line in lines]
-    # 1) внутри строки: «228\t1797\t,32» → «2 281 797,32»
-    for li, line in enumerate(out):
-        toks = line.split('\t')
-        i = 0
-        changed = False
-        while i < len(toks):
-            tok = toks[i].strip()
-            if (_NUM_FRAG_RE.match(tok or 'x') and len(re.sub(r'\D', '', tok)) >= 2
-                    and not _COMPLETE_AMOUNT_RE.match(tok)):
-                j = i + 1
-                parts = [tok]
-                while j < len(toks) and _NUM_FRAG_RE.match(toks[j].strip() or 'x'):
-                    t2 = toks[j].strip()
-                    if _COMPLETE_AMOUNT_RE.match(t2):
+    working = [dict(b) for b in blocks]
+
+    # 1) within one visual line: tight x-gap spans/pieces of one number
+    def hpass(items):
+        # group lines the same way reading_order does
+        lines = []
+        for b in sorted(items, key=lambda b: (-(b['y'] + b['h'] / 2.0), b['x'])):
+            for line in lines:
+                if _same_line(line[0], b):
+                    line.append(b)
+                    break
+            else:
+                lines.append([b])
+        out = []
+        for line in lines:
+            line.sort(key=lambda b: b['x'])
+            i = 0
+            while i < len(line):
+                a = line[i]
+                ta = a['text'].strip()
+                if (_INT_FRAG_RE.fullmatch(ta or 'x')
+                        and not _COMPLETE_AMOUNT_RE.fullmatch(ta)
+                        and len(_digits_compact(ta)) >= 2
+                        and _has_digit(ta) and i + 1 < len(line)):
+                    parts = [ta]
+                    x_end = a['x'] + a['w']
+                    k = i + 1
+                    merged = None
+                    while k < len(line):
+                        b = line[k]
+                        gap = b['x'] - x_end
+                        tol = max(0.003, 0.35 * min(a['h'], b['h']))
+                        if gap > tol:
+                            break
+                        tb = b['text'].strip()
+                        if _DEC_FRAG_RE.fullmatch(tb or 'x'):
+                            combined = ''.join(_digits_compact(p) for p in parts) + tb
+                            fmt = _fmt_amount(combined)
+                            strong = any(' ' in p or '\u00a0' in p or
+                                         len(_digits_compact(p)) >= 4 for p in parts)
+                            if fmt and strong:
+                                x0 = min(line[q]['x'] for q in range(i, k + 1))
+                                x1 = max(line[q]['x'] + line[q]['w'] for q in range(i, k + 1))
+                                ya = min(line[q]['y'] for q in range(i, k + 1))
+                                yb = max(line[q]['y'] + line[q]['h'] for q in range(i, k + 1))
+                                merged = {
+                                    'text': fmt,
+                                    'confidence': min(line[q]['confidence'] for q in range(i, k + 1)),
+                                    'x': x0, 'y': ya, 'w': x1 - x0, 'h': yb - ya,
+                                }
+                            break
+                        if (_INT_FRAG_RE.fullmatch(tb or 'x')
+                                and not _COMPLETE_AMOUNT_RE.fullmatch(tb)
+                                and _has_digit(tb)):
+                            parts.append(tb)
+                            x_end = b['x'] + b['w']
+                            k += 1
+                            continue
                         break
-                    parts.append(t2)
+                    if merged is not None:
+                        line[i:k + 1] = [merged]
+                i += 1
+            out.extend(line)
+        return out
+
+    working = hpass(working)
+
+    # 2) across adjacent lines: wrapped amount inside one narrow column
+    def vpass(items):
+        items = sorted(items, key=lambda b: (-(b['y'] + b['h'] / 2.0), b['x']))
+        used = [False] * len(items)
+        out = []
+        for i, a in enumerate(items):
+            if used[i]:
+                continue
+            ta = a['text'].strip()
+            can_start = (_INT_FRAG_RE.fullmatch(ta or 'x')
+                         and not _COMPLETE_AMOUNT_RE.fullmatch(ta)
+                         and _has_digit(ta)
+                         and (' ' in ta or '\u00a0' in ta or
+                              len(_digits_compact(ta)) >= 4))
+            if not can_start:
+                out.append(a)
+                continue
+            chain = [i]
+            combined = _digits_compact(ta)
+            cur = a
+            fmt = None
+            j = i + 1
+            while j < len(items) and j <= i + 4:
+                if used[j]:
                     j += 1
-                if j < len(toks) and _DEC_FRAG_RE.match(toks[j].strip() or 'x'):
-                    combined = ''.join(p.replace(' ', '').replace('\u00a0', '')
-                                       for p in parts) + toks[j].strip()
+                    continue
+                b = items[j]
+                # same column: significant x-interval overlap
+                ov = min(cur['x'] + cur['w'], b['x'] + b['w']) - max(cur['x'], b['x'])
+                if ov < 0.5 * min(cur['w'], b['w']):
+                    j += 1
+                    continue
+                gap = cur['y'] - (b['y'] + b['h'])
+                if gap < -0.006 or gap > max(0.008, 0.65 * min(cur['h'], b['h'])):
+                    j += 1
+                    continue
+                tb = b['text'].strip()
+                if not _NUM_FRAG_RE.fullmatch(tb or 'x') or not _has_digit(tb):
+                    j += 1
+                    continue
+                if _COMPLETE_AMOUNT_RE.fullmatch(tb):
+                    # wrapped total line ('148,97') may finish a split number;
+                    # never absorb zero cells or another row's amounts
+                    if tb.startswith('0') and tb.replace(' ', '').startswith('0,'):
+                        j += 1
+                        continue
+                    fmt = _fmt_amount(combined + _digits_compact(tb))
+                    if fmt:
+                        chain.append(j)
+                        used[j] = True
+                        break
+                    j += 1
+                    continue
+                combined += _digits_compact(tb)
+                chain.append(j)
+                used[j] = True
+                cur = b
+                if re.search(r'[,.]\d{2}$', combined):
                     fmt = _fmt_amount(combined)
                     if fmt:
-                        toks[i:j + 1] = [fmt]
-                        changed = True
-                        i += 1
-                        continue
-            i += 1
-        if changed and i == len(toks):
-            out[li] = '\t'.join(toks)
-    # 2) через перенос строки: последний фрагмент строки + начала следующих
-    li = 0
-    while li < len(out) - 1:
-        toks = out[li].split('\t')
-        idx = None
-        for k in range(len(toks) - 1, -1, -1):
-            t = toks[k].strip()
-            if (_NUM_FRAG_RE.match(t or 'x') and len(re.sub(r'\D', '', t)) >= 4
-                    and not _COMPLETE_AMOUNT_RE.match(t)):
-                idx = k
-                break
-        if idx is None:
-            li += 1
-            continue
-        combined = toks[idx].strip().replace(' ', '').replace('\u00a0', '')
-        consumed = []          # (line_index, token_index)
-        fmt = _fmt_amount(combined) if re.search(r'[,.]\d{2}$', combined) else None
-        nxt = li + 1
-        while not fmt and nxt < len(out) and nxt <= li + 4:
-            nt = out[nxt].split('\t')
-            if not nt:
-                break
-            cand = nt[0].strip()
-            if (not cand or not _NUM_FRAG_RE.match(cand.replace(',', '') or 'x')
-                    and not re.match(r'^[\d \u00a0.,]+$', cand)):
-                break
-            if _COMPLETE_AMOUNT_RE.match(cand) and combined.endswith(','):
-                # например «6 931» + «148,97» — целая сумма завершает склейку
-                fmt = _fmt_amount(combined + cand.replace(' ', '').replace('\u00a0', ''))
-                if fmt:
-                    consumed.append((nxt, 0))
-                break
-            if _COMPLETE_AMOUNT_RE.match(cand):
-                break
-            if not re.match(r'^[\d \u00a0.,]+$', cand):
-                break
-            combined += cand.replace(' ', '').replace('\u00a0', '')
-            consumed.append((nxt, 0))
-            if re.search(r'[,.]\d{2}$', combined):
-                fmt = _fmt_amount(combined)
-                break
-            nxt += 1
-        if fmt and consumed:
-            toks[idx] = fmt
-            out[li] = '\t'.join(toks)
-            for n, _ in consumed:
-                nt = out[n].split('\t')
-                if nt:
-                    del nt[0]
-                    out[n] = '\t'.join(nt)
-            li += 1
-        else:
-            li += 1
-    return out
+                        break
+                j += 1
+            if fmt and len(chain) > 1:
+                used[i] = True
+                xs = [items[k]['x'] for k in chain]
+                xe = [items[k]['x'] + items[k]['w'] for k in chain]
+                out.append({
+                    'text': fmt,
+                    'confidence': min(items[k]['confidence'] for k in chain),
+                    'x': min(xs), 'y': a['y'], 'w': max(xe) - min(xs), 'h': a['h'],
+                })
+            else:
+                out.append(a)
+        return out
+
+    return vpass(working)
 
 
-def reading_order(blocks, sep='\t'):
+def reading_order(blocks, sep='\t', _repair=True):
     """Group blocks into visual lines and join them with `sep`.
 
     Vision returns blocks in no useful order — column-major output of a table
     is the default. Upright text: lines top→bottom, cells left→right, joined
     with a tab. Sideways text (a photo rotated 90°): columns are the original
-    lines, read left→right, each column bottom→top. Split amounts (wrapped in
-    narrow cells or split PDF text spans) are glued back by
-    `repair_split_amounts`.
+    lines, read left→right, each column bottom→top. Amount fragments split by
+    PDF text spans or wrapped cells are glued by `_merge_split_amount_blocks`
+    using block geometry; pass `_repair=False` for the raw grouping.
     """
+    if _repair:
+        blocks = _merge_split_amount_blocks(blocks)
     if looks_rotated(blocks):
         columns = []
         for b in sorted(blocks, key=lambda b: (b['x'], b['y'])):
@@ -821,7 +947,7 @@ def reading_order(blocks, sep='\t'):
         for column in columns:
             column.sort(key=lambda b: -b['y'])
             out.append(sep.join(b['text'] for b in column))
-        return repair_split_amounts(out)
+        return out
 
     lines = []
     for b in sorted(blocks, key=lambda b: (-(b['y'] + b['h'] / 2.0), b['x'])):
@@ -835,9 +961,10 @@ def reading_order(blocks, sep='\t'):
     for line in lines:
         line.sort(key=lambda b: b['x'])
         out.append(sep.join(b['text'] for b in line))
-    return repair_split_amounts(out)
+    return out
 
 
+@_scoped
 def vision_ocr_lines(cgimage, ordered=True, sep='\t', **kw):
     """OCR a CGImage → list of strings (one per visual line)."""
     blocks = ocr_upright(cgimage, **kw)
@@ -882,7 +1009,7 @@ def _find_hits(blocks, needle):
 
 
 def crop_ocr(path, page_index, needle, det_dpi=300, dpi=800, pad=25,
-             row=False, retries=(450,), max_det_dpi=600):
+             row=False, retries=(450,), max_det_dpi=600, **kw):
     """High-res OCR of a line of a PDF page (two-stage, retry-safe).
 
     Stage 1: Vision at `det_dpi` finds every block containing `needle`
@@ -904,7 +1031,7 @@ def crop_ocr(path, page_index, needle, det_dpi=300, dpi=800, pad=25,
     def _detect(dpi_det):
         # bboxes stay in the displayed page frame, the same space the crop
         # is taken from (pdf_region_cgimage maps the box to the raw canvas)
-        return page_blocks(path, page_index, dpi_det)
+        return page_blocks(path, page_index, dpi_det, **kw)
 
     with _pool_scope():
         det_used = det_dpi
@@ -942,7 +1069,7 @@ def crop_ocr(path, page_index, needle, det_dpi=300, dpi=800, pad=25,
             sub = pdf_region_cgimage(path, page_index, (x0, y0, x1, y1), dpi,
                                      pad_px, raw=True)
             if sub:
-                sub_blocks = region_blocks(sub, path, page_index)
+                sub_blocks = region_blocks(sub, path, page_index, **kw)
                 lines = reading_order(sub_blocks)
             else:
                 lines = []
@@ -955,15 +1082,41 @@ def crop_ocr(path, page_index, needle, det_dpi=300, dpi=800, pad=25,
 # "746 703,08") with confidence 1.0, so confidence cannot flag it. These helpers
 # clean the frequent artifacts and validate requisites by their checksums — a
 # checksum failure is the only signal of a wrong read that needs no ground truth.
-_DECIMAL_DOT = re.compile(r'(?<![\d.])(\d{1,3}(?:[ \u00a0]\d{3})+|\d+)\.(\d{2})(?![\d.])')
+_DECIMAL_DOT_GROUPED = re.compile(
+    r'(?<![\d.])(\d{1,3}(?:[ \u00a0]\d{3})+)\.(\d{2})(?![\d.])')
+_DECIMAL_DOT_BARE = re.compile(
+    r'(?<![\d.])(\d{3,})\.(\d{2})(?![\d.])')
+_DOT_LABEL_BEFORE = re.compile(
+    r'(?:^|[\s(])(?:п\.?|пункт|разд\.?|раздел|рис\.?|табл\.?|версия|вер\.?|'
+    r'ГОСТ|ст\.?|№|вып\.?|прил\.?)\s*$', re.IGNORECASE)
+_DOT_MONEY_CONTEXT = re.compile(r'(?:руб|₽|RUB|итого|всего|сумм)', re.IGNORECASE)
 _NO_RE = re.compile(r'(?<![A-Za-zА-Яа-яЁё])N\s*[ºoоO0](?![а-яёa-zА-ЯЁё])')
 _CONFUSABLE = str.maketrans({'О': '0', 'о': '0', 'O': '0', 'o': '0',
                              'З': '3', 'з': '3', 'І': '1', 'I': '1', 'l': '1'})
 
 
 def fix_decimal_commas(text):
-    """'746 703.08' → '746 703,08'; dates like 01.02.2024 stay untouched."""
-    return _DECIMAL_DOT.sub(r'\1,\2', text)
+    """'746 703.08' → '746 703,08'; versions/clauses/dates stay untouched.
+
+    A dot decimal is rewritten when the number is space-grouped (money form,
+    `1 234.56`) or has ≥3 integer digits and is not a clause/figure/version
+    reference (`п. 3.10`, `версия 1.10`, `рис. 2.05`) and not a date. Bare
+    `N.NN` with 1-2 integer digits is left alone: it is indistinguishable from
+    a day.month date without context; pass explicit currency context only.
+    """
+    text = _DECIMAL_DOT_GROUPED.sub(r'\1,\2', text)
+
+    def bare(m):
+        start = m.start()
+        before = text[max(0, start - 24):start]
+        after = text[m.end():m.end() + 12]
+        if _DOT_LABEL_BEFORE.search(before):
+            return m.group(0)
+        if _DOT_MONEY_CONTEXT.search(before + ' ' + after):
+            return f'{m.group(1)},{m.group(2)}'
+        return m.group(0)
+
+    return _DECIMAL_DOT_BARE.sub(bare, text)
 
 
 def normalize_ocr_text(text):
@@ -1002,13 +1155,16 @@ def check_inn(value):
     d = _digits_only(value)
     if len(d) not in (10, 12):
         return None
-    w = {10: ([2, 4, 10, 3, 5, 9, 4, 6, 8], 9),
-         12: ([7, 2, 4, 10, 3, 5, 9, 4, 6, 8], [11, 10])}[len(d)]
+
     def digit(coeffs):
         return (sum(int(x) * c for x, c in zip(d, coeffs)) % 11) % 10
+
     if len(d) == 10:
-        return digit(w[0]) == int(d[9])
-    return digit(w[0]) == int(d[10]) and digit(w[1]) == int(d[11])
+        return digit([2, 4, 10, 3, 5, 9, 4, 6, 8]) == int(d[9])
+    # 12-digit: check digits are d[10] and d[11]
+    w11 = [7, 2, 4, 10, 3, 5, 9, 4, 6, 8]
+    w12 = [3, 7, 2, 4, 10, 3, 5, 9, 4, 6, 8]
+    return digit(w11) == int(d[10]) and digit(w12) == int(d[11])
 
 
 def check_ogrn(value):
@@ -1043,7 +1199,7 @@ def check_requisite(value):
 
 
 @_scoped
-def repair_requisites(path, page_index, dpi=DEFAULT_DPI, reread_dpi=800):
+def repair_requisites(path, page_index, dpi=DEFAULT_DPI, reread_dpi=800, **kw):
     """Validate ИНН/ОГРН/СНИЛС blocks on a page and re-read the failing ones.
 
     OCR misreads are often invisible (confidence stays high); a failed checksum
@@ -1064,7 +1220,7 @@ def repair_requisites(path, page_index, dpi=DEFAULT_DPI, reread_dpi=800):
             box = (b['x'], b['y'], b['x'] + b['w'], b['y'] + b['h'])
             sub = pdf_region_cgimage(path, page_index, box, reread_dpi,
                                      pad_px=12, raw=True)
-            candidates = (reading_order(region_blocks(sub, path, page_index))
+            candidates = (reading_order(region_blocks(sub, path, page_index, **kw))
                           if sub else [])
             fixed = None
             for cand in candidates:
@@ -1089,14 +1245,29 @@ def _default_workers():
 def _parse_pages(spec, page_count):
     """'1-5,9' → {1,2,3,4,5,9} (1-based, clamped to the document).
 
-    An empty spec means "all pages"; anything that is not a number raises a
-    readable ValueError instead of the int() internals.
+    `spec` may also be any iterable of 1-based ints (as promised by
+    `ocr_pdf_pages`). An empty spec means "all pages"; negatives and malformed
+    chunks raise a readable ValueError instead of the int() internals.
     """
+    if not isinstance(spec, str):
+        try:
+            wanted = {int(p) for p in spec}
+        except (TypeError, ValueError):
+            raise ValueError(f'bad --pages iterable: {spec!r}')
+        if not wanted:
+            return set(range(1, page_count + 1))
+        bad = sorted(p for p in wanted if p < 1 or p > page_count)
+        if bad:
+            raise ValueError(f'pages out of range: {bad} (document has '
+                             f'{page_count} page(s))')
+        return wanted
     wanted = set()
     for chunk in str(spec).replace(' ', '').split(','):
         if not chunk:
             continue
         try:
+            if chunk.startswith('-') or '--' in chunk:
+                raise ValueError
             if '-' in chunk:
                 first, _, last = chunk.partition('-')
                 start = max(1, min(int(first or 1), page_count))
@@ -1186,13 +1357,24 @@ def ocr_pdf_pages(path, dpi=DEFAULT_DPI, workers=None, progress=None,
             # warm-up call on this thread (72 dpi) removes that failure mode.
             try:
                 ocr_upright(pdf_page_cgimage(path, job_pages[0], 72))
-            except Exception:
-                pass
+            except Exception as exc:       # noqa: BLE001 — warm-up is best effort
+                print(f'note: Vision warm-up OCR failed ({exc})',
+                      file=sys.stderr)
             with ThreadPoolExecutor(max_workers=workers) as ex:
                 done = list(ex.map(_job, job_pages))
         else:
             done = [_job(i) for i in job_pages]
+        try:
+            mwarn = fitz.TOOLS.mupdf_warnings() or ''
+        except Exception:
+            mwarn = ''
+        corrupt_stream = ('cannot load content' in mwarn or
+                          'object is not a stream' in mwarn)
         for page_index, kind, payload in done:
+            if kind == 'blocks' and not payload and corrupt_stream:
+                kind = 'error'
+                payload = (f'[OCR ERROR p{page_index + 1}: corrupt PDF content '
+                           f'stream, page is unreadable]')
             results[page_index + 1] = (kind, payload)
             if progress:
                 text = ('\n'.join(reading_order(payload))
@@ -1237,7 +1419,7 @@ def _image_cgimage_via_pil(path):
 
 
 _ICON_UTIS = ('com.microsoft.ico', 'com.apple.icns', 'public.icns')
-_EXIF_TO_CCW = {1: 0, 8: 90, 3: 180, 6: 270}
+_EXIF_TO_CCW = {1: 0, 5: 90, 8: 90, 3: 180, 7: 270, 6: 270}
 
 
 def _image_frames_via_pil(path):
@@ -1309,8 +1491,8 @@ def _image_frames(path):
             if entries:
                 if uti in _ICON_UTIS or (len(entries) > 1 and
                                          path.lower().endswith(('.ico', '.icns', '.cur'))):
-                    frames = [(max(entries, key=lambda e: e[0])[1],
-                               max(entries, key=lambda e: e[0])[2])]
+                    best = max(entries, key=lambda e: e[0])
+                    frames = [(best[1], best[2])]
                 else:
                     frames = [(img, ori) for _, img, ori in entries]
     if not frames:
@@ -1327,15 +1509,64 @@ def _frame_blocks(img, orientation, min_confidence=0.0, **kw):
     return _upright_rescue(img, base, min_confidence=min_confidence, **kw)
 
 
+def _image_frame_count_fast(path):
+    """Count OCR-able frames from metadata without decoding pixels."""
+    try:
+        import Quartz
+        with _pool_scope():
+            url = Quartz.CFURLCreateWithFileSystemPath(
+                None, os.path.abspath(path), Quartz.kCFURLPOSIXPathStyle, False)
+            src = Quartz.CGImageSourceCreateWithURL(url, None)
+            if src:
+                uti = str(Quartz.CGImageSourceGetType(src) or '')
+                n = int(Quartz.CGImageSourceGetCount(src))
+                if n > 0:
+                    if (uti in _ICON_UTIS or
+                            (n > 1 and path.lower().endswith(('.ico', '.icns', '.cur')))):
+                        return 1
+                    return n
+    except Exception:
+        pass
+    try:
+        from PIL import Image
+        with Image.open(path) as im:
+            return 1 if im.format == 'ICO' else int(getattr(im, 'n_frames', 1))
+    except Exception:
+        return len(_image_frames(path))
+
+
 def image_frame_count(path):
-    """Number of OCR-able frames in an image file."""
-    return len(_image_frames(path))
+    """Number of OCR-able frames in an image file (metadata only, no decode)."""
+    return _image_frame_count_fast(path)
+
+
+def image_blocks_batch(path, pages=None, min_confidence=0.0, **kw):
+    """OCR selected image frames, decoding the file once.
+
+    Returns [(page_no_1based, blocks)]; `pages` is 1-based (`'1-2'` or an
+    iterable of ints like `ocr_pdf_pages`).
+    """
+    frames = _image_frames(path)
+    if not frames:
+        raise RuntimeError(f'cannot read image: {path}')
+    selected = (_parse_pages(pages, len(frames)) if pages is not None
+                else set(range(1, len(frames) + 1)))
+    if not selected:
+        raise ValueError(f'--pages selects no frames (image has {len(frames)})')
+    out = []
+    with _pool_scope():
+        for idx in sorted(selected):
+            img, ori = frames[idx - 1]
+            out.append((idx, _frame_blocks(img, ori,
+                                           min_confidence=min_confidence, **kw)))
+    return out
 
 
 def image_blocks(path, min_confidence=0.0, page=0, **kw):
     """Vision blocks of one raster-image frame (png/jpg/tiff/heic/ico/webp...).
 
     `page` is a 0-based frame index for multi-page TIFF/GIF (first by default).
+    Decodes the file; for several frames call `image_blocks_batch` once.
     """
     frames = _image_frames(path)
     if not frames:
@@ -1355,21 +1586,16 @@ def ocr_image(path, pages=None, min_confidence=0.0, **kw):
     PDFs, e.g. '1-2'); a single-frame image returns plain text. Icons pick the
     largest frame, EXIF orientation is honored via Vision orientation hints.
     """
-    frames = _image_frames(path)
-    if not frames:
+    frames_count = image_frame_count(path)
+    if frames_count < 1:
         raise RuntimeError(f'cannot read image: {path}')
-    selected = (_parse_pages(pages, len(frames)) if pages is not None
-                else set(range(1, len(frames) + 1)))
-    if not selected:
-        raise ValueError(f'--pages selects no frames (image has {len(frames)})')
+    batches = image_blocks_batch(path, pages=pages,
+                                 min_confidence=min_confidence, **kw)
+    multi = frames_count > 1
     out = []
-    multi = len(frames) > 1
-    with _pool_scope():
-        for idx in sorted(selected):
-            img, ori = frames[idx - 1]
-            blocks = _frame_blocks(img, ori, min_confidence=min_confidence, **kw)
-            body = '\n'.join(reading_order(blocks))
-            out.append(f'--- page {idx} ---\n{body}' if multi else body)
+    for idx, blocks in batches:
+        body = '\n'.join(reading_order(blocks))
+        out.append(f'--- page {idx} ---\n{body}' if multi else body)
     return '\n\n'.join(out)
 
 
@@ -1388,7 +1614,8 @@ def _looks_like_pdf(path):
     """PDF by content, not by extension: a PNG named .pdf is still an image."""
     try:
         with open(path, 'rb') as fh:
-            return fh.read(5) == b'%PDF-'
+            head = fh.read(1024)
+            return head.lstrip().startswith(b'%PDF-')
     except OSError:
         return path.lower().endswith('.pdf')
 
@@ -1398,13 +1625,14 @@ def main():
         description='Apple Vision OCR for PDFs and images (macOS).',
         epilog='Reading order: blocks of one visual line are joined by a tab.')
     ap.add_argument('files', nargs='+', help='PDF or image files')
-    ap.add_argument('--workers', type=int, default=None,
-                    help='parallel OCR threads for PDFs (default: min(4, CPUs), max 32)')
+    ap.add_argument('--workers', type=_positive_int, default=None,
+                    help='parallel rendering threads for PDFs (default: min(4, CPUs); '
+                         'Vision calls themselves are serialized)')
     ap.add_argument('--dpi', type=_positive_int, default=DEFAULT_DPI)
     ap.add_argument('--force-ocr', action='store_true',
                     help='OCR every selected page, ignore its text layer')
     ap.add_argument('--pages', default=None,
-                    help="PDF pages to process, 1-based, e.g. '1-5,9'")
+                    help="pages/frames to process, 1-based, e.g. '1-5,9'")
     ap.add_argument('--custom-words', default=None,
                     help='comma-separated vocabulary for Vision (КС-2, СМР, names)')
     ap.add_argument('--auto-lang', action='store_true',
@@ -1458,13 +1686,7 @@ def main():
                     print()
             else:
                 n_frames = image_frame_count(f)
-                selected = (_parse_pages(args.pages, n_frames) if args.pages
-                            else set(range(1, n_frames + 1)))
-                if not selected:
-                    raise ValueError(f'--pages selects no frames '
-                                     f'(image has {n_frames})')
-                all_blocks = [(idx, image_blocks(f, page=idx - 1, **vkw))
-                              for idx in sorted(selected)]
+                all_blocks = image_blocks_batch(f, pages=args.pages, **vkw)
                 if args.json:
                     payload.append({'file': f, 'pages': [
                         {'page': idx, 'blocks': blocks}
@@ -1491,7 +1713,10 @@ def main():
 
     if args.json:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
-    if errors:
+    has_page_error = any('error' in p or
+                         any('error' in pg for pg in p.get('pages', []))
+                         for p in payload)
+    if errors or has_page_error:
         sys.exit(1)
 
 

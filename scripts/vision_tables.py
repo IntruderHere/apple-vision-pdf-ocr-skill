@@ -40,12 +40,22 @@ def ensure_binary(rebuild=False):
             and os.path.getmtime(_BIN) >= os.path.getmtime(_SRC)):
         return _BIN
     os.makedirs(_CACHE_DIR, exist_ok=True)
-    tmp = _BIN + '.tmp'
-    res = subprocess.run(['swiftc', '-O', '-o', tmp, _SRC],
-                         capture_output=True, text=True, timeout=180)
-    if res.returncode != 0:
-        raise RuntimeError('swiftc failed: ' + (res.stderr or '').strip()[:300])
-    os.replace(tmp, _BIN)
+    import tempfile
+    fd, tmp = tempfile.mkstemp(prefix='vision_tables_bin_', suffix='.tmp',
+                               dir=_CACHE_DIR)
+    os.close(fd)
+    try:
+        res = subprocess.run(['swiftc', '-O', '-o', tmp, _SRC],
+                             capture_output=True, text=True, timeout=180)
+        if res.returncode != 0:
+            raise RuntimeError('swiftc failed: ' + (res.stderr or '').strip()[:300])
+        os.replace(tmp, _BIN)
+    finally:
+        try:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        except OSError:
+            pass
     return _BIN
 
 
@@ -87,7 +97,12 @@ def swift_tables(pdf, page_index, dpi=vision_ocr.DEFAULT_DPI):
 
 
 def columns_tables(pdf, page_index, dpi=250):
-    """Откат: геометрический разбор `table_columns.py` → одна таблица строк."""
+    """Откат: геометрический разбор `table_columns.py` → одна таблица строк.
+
+    Returns (tables, text) with the same contract as `swift_tables`: cell texts
+    as strings in one transcript line per row; an empty/failed parse is [] or
+    an exception, never a fake empty table.
+    """
     res = subprocess.run(
         [sys.executable, os.path.join(_HERE, 'table_columns.py'), pdf,
          '--page', str(page_index + 1), '--dpi', str(dpi), '--json'],
@@ -95,8 +110,16 @@ def columns_tables(pdf, page_index, dpi=250):
     if res.returncode != 0:
         raise RuntimeError(res.stderr.strip()[:300] or 'table_columns failed')
     data = json.loads(res.stdout)
+    if data.get('error'):
+        raise RuntimeError('table_columns: ' + str(data['error']))
     rows = [r['cells'] for r in data.get('rows', [])]
-    return [{'rows': [[{'text': c} for c in row] for row in rows]}], data
+    cells = [[{
+        'text': c,
+        'rowRange': [ri, ri],
+        'columnRange': [ci, ci],
+    } for ci, c in enumerate(row)] for ri, row in enumerate(rows)]
+    text = '\n'.join(' | '.join(c or '' for c in row) for row in rows)
+    return ([{'rows': cells}] if rows else []), text
 
 
 def page_tables(pdf, page_index, dpi=vision_ocr.DEFAULT_DPI, engine='auto'):
@@ -111,8 +134,12 @@ def page_tables(pdf, page_index, dpi=vision_ocr.DEFAULT_DPI, engine='auto'):
                 raise
             print(f'note: vision_tables swift path unavailable ({e}); '
                   'falling back to table_columns.py', file=sys.stderr)
-    tables, data = columns_tables(pdf, page_index, dpi)
-    return tables, data, 'columns'
+    try:
+        tables, text = columns_tables(pdf, page_index, dpi)
+    except Exception as exc:                                   # noqa: BLE001
+        print(f'ERROR: таблицы не разобраны: {exc}', file=sys.stderr)
+        return [], '', 'columns'
+    return tables, text, 'columns'
 
 
 def _cells(row):
@@ -131,6 +158,10 @@ def main():
     ap.add_argument('--save-json', metavar='FILE',
                     help='сохранить весь машинный вывод (таблицы + транскрипт)')
     a = ap.parse_args()
+    if a.page < 1:
+        sys.exit(f'--page is 1-based: page 1 is the first page, got {a.page}')
+    if a.dpi <= 0:
+        sys.exit(f'--dpi must be > 0, got {a.dpi}')
 
     started = time.time()
     tables, text, engine = page_tables(a.pdf, a.page - 1, a.dpi, a.engine)

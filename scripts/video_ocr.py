@@ -36,10 +36,10 @@ VIDEO_EXT = ('.mp4', '.mov', '.m4v', '.avi', '.mkv', '.webm', '.mpg', '.mpeg',
 
 
 def _hms(seconds):
-    s = max(0.0, float(seconds))
-    h = int(s // 3600)
-    m = int((s % 3600) // 60)
-    return f'{h:d}:{m:02d}:{s % 60:05.2f}'
+    cs = int(round(max(0.0, float(seconds)) * 100))
+    h = cs // 360000
+    m = (cs % 360000) // 6000
+    return f'{h:d}:{m:02d}:{(cs % 6000) / 100:05.2f}'
 
 
 def _flat(text):
@@ -54,12 +54,22 @@ def ensure_av_binary(rebuild=False):
             and os.path.getmtime(_BIN) >= os.path.getmtime(_SRC)):
         return _BIN
     os.makedirs(_CACHE_DIR, exist_ok=True)
-    tmp = _BIN + '.tmp'
-    res = subprocess.run(['swiftc', '-O', '-o', tmp, _SRC],
-                         capture_output=True, text=True, timeout=180)
-    if res.returncode != 0:
-        raise RuntimeError('swiftc failed: ' + (res.stderr or '').strip()[:300])
-    os.replace(tmp, _BIN)
+    import tempfile
+    fd, tmp = tempfile.mkstemp(prefix='video_frames_bin_', suffix='.tmp',
+                               dir=_CACHE_DIR)
+    os.close(fd)
+    try:
+        res = subprocess.run(['swiftc', '-O', '-o', tmp, _SRC],
+                             capture_output=True, text=True, timeout=180)
+        if res.returncode != 0:
+            raise RuntimeError('swiftc failed: ' + (res.stderr or '').strip()[:300])
+        os.replace(tmp, _BIN)
+    finally:
+        try:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        except OSError:
+            pass
     return _BIN
 
 
@@ -120,9 +130,10 @@ def ocr_video(path, every=1.0, start=0.0, end=None, engine='auto',
               auto_detect_language=False, normalize=False, keep=False):
     """Покадровый OCR видео → список dict(t, text, blocks?).
 
-    Кадры извлекаются во временную папку (или `--frames-dir`), читаются
-    Apple Vision; повтор подряд идемпотентен по времени: макс. 1 кадр на
-    `every` секунд.
+    Кадры извлекаются во временную папку (можно сохранить `--keep-frames`),
+    читаются Apple Vision; повтор подряд идемпотентен по времени: макс.
+    1 кадр на `every` секунд. Если кадров нет (пустое видео/неверный
+    диапазон) — RuntimeError, а не тихий пустой результат.
     """
     outdir = tempfile.mkdtemp(prefix='video_ocr_')
     if keep:
@@ -132,7 +143,8 @@ def ocr_video(path, every=1.0, start=0.0, end=None, engine='auto',
     try:
         frames = extract_frames(path, outdir, every, start, end, engine)
         if not frames:
-            return []
+            raise RuntimeError(f'no frames extracted from {path} '
+                               f'(start={start}, end={end}, every={every})')
         results = []
         def _one(item):
             t, frame_path = item
@@ -145,12 +157,9 @@ def ocr_video(path, every=1.0, start=0.0, end=None, engine='auto',
             except Exception as e:                     # noqa: BLE001
                 return t, f'[OCR ERROR: {e}]', []
         if workers and workers > 1 and len(frames) > 1:
-            import Quartz, Vision  # noqa: F401 — прогрев на текущем потоке
             from concurrent.futures import ThreadPoolExecutor
-            try:
-                vision_ocr.image_blocks(frames[0][1], **kw)
-            except Exception:
-                pass
+            # Vision calls are serialized inside vision_ocr (_VISION_LOCK);
+            # threads here only overlap image decoding/encoding of PNG frames.
             with ThreadPoolExecutor(max_workers=min(workers, 16)) as ex:
                 done = list(ex.map(_one, frames))
         else:
@@ -167,7 +176,6 @@ def ocr_video(path, every=1.0, start=0.0, end=None, engine='auto',
 def select_output(results, dedupe=True, unique_lines=False, keep_empty=False):
     """Отбор кадров для печати: склейка повторов, только новые строки."""
     out = []
-    seen_frames = set()
     seen_lines = set()
     last_key = None
     for item in results:
@@ -192,7 +200,6 @@ def select_output(results, dedupe=True, unique_lines=False, keep_empty=False):
                 continue
             item = dict(item, text='\n'.join(new_lines))
         out.append(item)
-        seen_frames.add(item['t'])
     return out
 
 
@@ -222,6 +229,14 @@ def main():
     ap.add_argument('--keep-frames', action='store_true',
                     help='не удалять извлечённые кадры (напечатает путь)')
     a = ap.parse_args()
+    if a.every <= 0:
+        ap.error(f'--every must be > 0, got {a.every}')
+    if a.start < 0:
+        ap.error(f'--start must be >= 0, got {a.start}')
+    if a.end is not None and a.end <= a.start:
+        ap.error(f'--end ({a.end}) must be greater than --start ({a.start})')
+    if a.workers < 1:
+        ap.error(f'--workers must be >= 1, got {a.workers}')
     words = [w.strip() for w in (a.custom_words or '').split(',') if w.strip()]
     started = time.time()
     payload = []

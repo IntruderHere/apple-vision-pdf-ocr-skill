@@ -37,13 +37,28 @@ def _clean_amount(t):
     """One amount token → '1234.56'-style string or None.
 
     Cyrillic З/О misreads inside a number ('З 500,00') are repaired only when
-    the whole token is numeric-like (`vision_ocr.fix_number_token`).
+    the whole token is numeric-like (`vision_ocr.fix_number_token`). Plain
+    integers (row numbers, years) and short dot-pairs (`27.03` = date,
+    `1.10` = version/clause) are rejected: they are not money cells and used
+    to pollute column clustering.
     """
-    s = t.strip().replace('\u00a0', ' ').replace(' ', '').replace(',', '.')
+    raw = t.strip().replace('\u00a0', ' ')
+    s = raw.replace(' ', '').replace(',', '.')
     if not AMOUNT_RE.fullmatch(s):
         fixed = vision_ocr.fix_number_token(s)
-        if fixed is not None:
-            s = fixed.replace(',', '.')
+        if fixed is None:
+            return None
+        s = fixed.replace(',', '.')
+        raw = fixed
+    compact = s.lstrip('-')
+    if ',' not in raw and '.' not in raw:
+        # bare integer: reject years and short row numbers
+        if len(compact) <= 3 or (len(compact) == 4 and 1900 <= int(compact) <= 2100):
+            return None
+    if ',' not in raw and '.' in raw:
+        left, _, frac = compact.partition('.')
+        if len(left) <= 2:            # 27.03, 1.5, 12.05 — dates/versions
+            return None
     return s
 
 
@@ -125,6 +140,23 @@ def cluster(values, tol):
         else:
             out.append([v])
     return [sum(c) / len(c) for c in out]
+
+
+def cluster_intervals(intervals, gap_tol=0.004):
+    """Merge overlapping/touching x-intervals into column ranges.
+
+    Numeric cells in a column are left-, right- or centre-aligned, and their
+    widths vary with the amount's magnitude; clustering by centre splits one
+    column into several (observed 3 -> 5 on the fixture). Intervals overlap
+    regardless of alignment, so they are merged by small horizontal gap.
+    """
+    out = []
+    for x0, x1 in sorted(intervals):
+        if out and x0 <= out[-1][1] + gap_tol:
+            out[-1][1] = max(out[-1][1], x1)
+        else:
+            out.append([x0, x1])
+    return out
 
 
 def estimate_shear(pts, tol=0.010, span=0.10, step=0.002):
@@ -226,11 +258,26 @@ def analyse(pdf, pno, deg=None, xtol=0.010, ytol=0.008, dpi=250):
             derotated = True
     pts = [(a['x'] + a['w'] / 2, a['y'] + a['h'] / 2) for a in amts]
     k = estimate_shear(pts, tol=xtol)
-    xs = [x + k * (y - 0.5) for x, y in pts]
-    centers = cluster(xs, xtol)
+    intervals = []
+    for a in amts:
+        yc = a['y'] + a['h'] / 2
+        x0 = a['x'] + k * (yc - 0.5)
+        intervals.append((x0, x0 + a['w']))
+    ranges = cluster_intervals(intervals, gap_tol=max(0.003, 0.5 * ytol))
+    centers = [(lo + hi) / 2.0 for lo, hi in ranges]
 
-    def col_of(x):
-        return min(range(len(centers)), key=lambda i: abs(centers[i] - x))
+    def col_of(a):
+        yc = a['y'] + a['h'] / 2
+        x0 = a['x'] + k * (yc - 0.5)
+        x1 = x0 + a['w']
+        best_i, best_score = 0, -1.0
+        for i, (lo, hi) in enumerate(ranges):
+            ov = min(x1, hi) - max(x0, lo)
+            if ov > best_score:
+                best_i, best_score = i, ov
+        if best_score > 0:
+            return best_i
+        return min(range(len(centers)), key=lambda i: abs(centers[i] - (x0 + x1) / 2))
 
     rows = {}
     for a in amts:
@@ -261,8 +308,7 @@ def analyse(pdf, pno, deg=None, xtol=0.010, ytol=0.008, dpi=250):
         items = sorted(rows[key], key=lambda a: a['x'])
         cells = [''] * len(centers)
         for a in items:
-            xc = a['x'] + a['w'] / 2 + k * (a['y'] + a['h'] / 2 - 0.5)
-            cells[col_of(xc)] = a['text']
+            cells[col_of(a)] = a['text']
         vals = [val(c) for c in cells if c]
         y = sum(a['y'] + a['h'] / 2 for a in items) / len(items)
         total_like = False
@@ -288,6 +334,10 @@ def main():
     ap.add_argument('--try-all', action='store_true',
                     help='перебрать 0/90/180/270 и показать строку ИТОГО в каждом')
     a = ap.parse_args()
+    if a.page < 1:
+        sys.exit(f'--page is 1-based: page 1 is the first page, got {a.page}')
+    if a.dpi <= 0:
+        sys.exit(f'--dpi must be > 0, got {a.dpi}')
 
     if a.try_all:
         for deg in (0, 90, 180, 270):

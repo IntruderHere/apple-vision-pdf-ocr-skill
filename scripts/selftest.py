@@ -204,6 +204,36 @@ def run_cli_checks(paths, outdir):
           fake.returncode == 0 and 'Всего к оплате' in fake.stdout,
           (fake.stdout or fake.stderr).strip()[:100])
 
+    # повреждённый (обрезанный) PDF: должен дать ошибку и валидный JSON
+    trunc = os.path.join(outdir, 'trunc.pdf')
+    with open(paths['scan_pdf'], 'rb') as fh:
+        data = fh.read()
+    with open(trunc, 'wb') as fh:
+        fh.write(data[:max(200, len(data) // 2)])
+    tr = subprocess.run([sys.executable, cli, trunc, '--json'],
+                        capture_output=True, text=True, timeout=120)
+    try:
+        tj = json.loads(tr.stdout)
+        tr_error = any('error' in p for p in tj[0].get('pages', []))
+    except Exception:                        # noqa: BLE001
+        tj, tr_error = None, False
+    check('CLI: обрезанный PDF → JSON валиден, страница помечена error',
+          tr.returncode == 1 and tj is not None and tr_error,
+          f'rc={tr.returncode} out={tr.stdout[:100]!r} err={tr.stderr[:80]!r}')
+    for tool in ('table_columns.py', 'vision_tables.py'):
+        p0 = subprocess.run([sys.executable, os.path.join(_HERE, tool),
+                             paths['scan_pdf'], '--page', '0'],
+                            capture_output=True, text=True, timeout=60)
+        check(f'{tool}: --page 0 отклонён без traceback',
+              p0.returncode != 0 and '1-based' in p0.stderr
+              and 'Traceback' not in p0.stderr,
+              (p0.stderr or '')[-120:])
+    pneg = subprocess.run([sys.executable, cli, paths['scan_pdf'],
+                           '--pages', '-1'],
+                          capture_output=True, text=True, timeout=60)
+    check('CLI: --pages -1 отклонён', pneg.returncode != 0
+          and 'bad --pages' in pneg.stderr, (pneg.stderr or '')[:100])
+
     # --- 9. матричная таблица: столбцы и строка ИТОГО по координатам
     import make_test_scan as _mts
     font = _mts._font()
@@ -327,6 +357,8 @@ def run_cli_checks(paths, outdir):
               and 'Альфа' in vtext and '3 500,00' in vtext and 'ИТОГО' in vtext,
               f"engine={vdata.get('engine')} tables={len(vt)} "
               f"stderr={tv.stderr.strip()[-80:]}")
+        check('vision_tables: поле text — строка (единый контракт движков)',
+              isinstance(vdata.get('text'), str), type(vdata.get('text')).__name__)
 
 
 def main():
@@ -409,6 +441,13 @@ def main():
         bad_spec = True
     check('_parse_pages: мусор → ValueError', bad_spec)
     try:
+        vision_ocr._parse_pages('-1', 5)
+        neg_spec = False
+    except ValueError:
+        neg_spec = True
+    check('_parse_pages: отрицательный аргумент → ValueError', neg_spec)
+    check('_parse_pages: iterable of ints', vision_ocr._parse_pages([1, 3], 5) == {1, 3})
+    try:
         vision_ocr.vision_page(paths['scan_pdf'], 9)
         oob = False
     except Exception as e:  # noqa: BLE001
@@ -485,6 +524,12 @@ def main():
     check('ИНН: 7707083893 верный, 7707083894 нет',
           vision_ocr.check_inn('7707083893') is True
           and vision_ocr.check_inn('7707083894') is False)
+    check('ИНН 12 цифр: 500100732259 верный, ...250 нет',
+          vision_ocr.check_inn('500100732259') is True
+          and vision_ocr.check_inn('500100732250') is False)
+    check('fix_decimal_commas: версии/пункты не тронуты',
+          vision_ocr.fix_decimal_commas('версия 1.10, п. 3.10, раздел 12.05') ==
+          'версия 1.10, п. 3.10, раздел 12.05')
     check('ОГРН/СНИЛС контрольные суммы',
           vision_ocr.check_ogrn('1027700132195') is True
           and vision_ocr.check_ogrn('1027700132196') is False
@@ -544,18 +589,29 @@ def main():
                               for _, lines in rcrop for line in lines),
           str(rcrop)[:160])
 
-    # --- 11b. склейка разорванных сумм (reading_order / repair_split_amounts)
-    r1 = vision_ocr.repair_split_amounts(
-        ['ИТОГО\t228\t1797\t,32\t852823,86\t0,00\t313\t4621\t,18'])
-    check('repair_split_amounts: текст-слой 228/1797/,32 → 2 281 797,32',
-          r1 == ['ИТОГО\t2 281 797,32\t852823,86\t0,00\t3 134 621,18'], repr(r1))
-    r2 = vision_ocr.repair_split_amounts(
-        ['0,00\t6 93', 'ИТОГО\t1\t6 931', '148,\t148,97', '97'])
-    check('repair_split_amounts: перенос ячейки 6 931/148,/97 → 6 931 148,97',
-          '6 931 148,97' in '\n'.join(r2), repr(r2))
-    r3 = vision_ocr.repair_split_amounts(['123\t456,78\t0,00\t0,00'])
-    check('repair_split_amounts: соседние целое и сумма не склеиваются',
-          r3 == ['123\t456,78\t0,00\t0,00'], repr(r3))
+    # --- 11b. склейка разорванных сумм по геометрии (reading_order)
+    def _blk(text, x, y, w, h):
+        return {'text': text, 'confidence': 1.0, 'x': x, 'y': y, 'w': w, 'h': h}
+    m1 = vision_ocr._merge_split_amount_blocks([
+        _blk('Итого', 0.21, 0.708, 0.05, 0.020),
+        _blk('228', 0.276, 0.708, 0.0214, 0.020),
+        _blk('1797', 0.2974, 0.708, 0.0285, 0.020),
+        _blk(',32', 0.3262, 0.708, 0.0178, 0.020)])
+    mtext1 = [b['text'] for b in m1]
+    check('склейка сумм: спаны 228/1797/,32 → 2 281 797,32',
+          '2 281 797,32' in mtext1, repr(mtext1))
+    m2 = vision_ocr._merge_split_amount_blocks([
+        _blk('6 931', 0.847, 0.831, 0.032, 0.019),
+        _blk('148,97', 0.847, 0.807, 0.039, 0.021)])
+    check('склейка сумм: перенос 6 931 / 148,97 → 6 931 148,97',
+          [b['text'] for b in m2] == ['6 931 148,97'],
+          repr([b['text'] for b in m2]))
+    m3 = vision_ocr._merge_split_amount_blocks([
+        _blk('12', 0.10, 0.70, 0.020, 0.020),
+        _blk('34', 0.15, 0.70, 0.020, 0.020),
+        _blk(',00', 0.25, 0.70, 0.020, 0.020)])
+    check('склейка сумм: разные ячейки 12 / 34 / ,00 не склеиваются',
+          [b['text'] for b in m3] == ['12', '34', ',00'], repr([b['text'] for b in m3]))
 
     # --- 12. форматы изображений: png/jpg/webp/bmp/tiff/heic/ico, multi-page
     # TIFF и EXIF Orientation=6 (фото с телефона) через подсказку ориентации
@@ -630,7 +686,9 @@ def main():
           exif_txt[:100].replace('\n', ' / '))
 
     # --- 13. видео: кадры с шага every, два слайда, склейка повторов
-    if shutil.which('ffmpeg'):
+    if not shutil.which('ffmpeg'):
+        print('SKIP  видео: ffmpeg недоступен (источник mp4 не создать)')
+    else:
         try:
             vid = os.path.join(outdir, 'lecture.mp4')
             subprocess.run(
