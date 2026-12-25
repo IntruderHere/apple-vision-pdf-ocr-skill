@@ -930,13 +930,11 @@ def _merge_split_amount_blocks(blocks):
                     fmt = _fmt_amount(combined + _digits_compact(tb))
                     if fmt:
                         chain.append(j)
-                        used[j] = True
                         break
                     j += 1
                     continue
                 combined += _digits_compact(tb)
                 chain.append(j)
-                used[j] = True
                 cur = b
                 if re.search(r'[,.]\d{2}$', combined):
                     fmt = _fmt_amount(combined)
@@ -944,7 +942,8 @@ def _merge_split_amount_blocks(blocks):
                         break
                 j += 1
             if fmt and len(chain) > 1:
-                used[i] = True
+                for k in chain:
+                    used[k] = True
                 xs = [items[k]['x'] for k in chain]
                 xe = [items[k]['x'] + items[k]['w'] for k in chain]
                 out.append({
@@ -953,6 +952,7 @@ def _merge_split_amount_blocks(blocks):
                     'x': min(xs), 'y': a['y'], 'w': max(xe) - min(xs), 'h': a['h'],
                 })
             else:
+                # tentative chain rejected: all its blocks must still be emitted
                 out.append(a)
         return out
 

@@ -2,7 +2,7 @@
 name: apple-vision-pdf-ocr
 display-name: Apple Vision PDF OCR
 description: OCR сканов PDF и картинок через Apple Vision (macOS).
-version: "1.9.2"
+version: "1.9.3"
 author: ivan
 license: MIT
 platforms: [macos]
@@ -151,13 +151,20 @@ indices must be integers, not 'str'`, `reading_order(blocks).split(...)` →
   (`1.10`, `3.10`, `12.05` — не суммы). `fix_number_token('З 500,00')` →
   `3500,00` — только для токенов, целиком состоящих из цифр и путаемых глиф
   (`О/о/O/o`, `З/з`, `І/I/l`); слова не переписываются.
+- **Префикс ООО**: смешанные OCR-токены `0O0`, `0О0`, `0ОO` (цифра `0` + буква
+  `O/О`) в `reading_order()` и `normalize_ocr_text()` автоматически заменяются на
+  `ООО` (`fix_company_prefixes`); чисто цифровые `000` в суммах (`8 000 000,00`) и
+  обычные коды не трогаются. `_blocks_penalty` считает мусор до этой чистки
+  (`_fix_company=False`), иначе rescue теряет сигнал.
 - **Контрольные суммы реквизитов**: `check_inn` (10/12), `check_ogrn` (13/15),
   `check_snils` (11), `check_requisite`. У 12-значного ИНН своя таблица весов
   (позиции 3–12): не переиспользуйте 10-значную — будут ложные отказы (контроль:
   `500100732259` валиден, `500100732250` нет). `repair_requisites(path, page, dpi)` валидирует
-  их по блокам страницы и перечитывает провалившиеся из кропа 800 dpi: confidence
-  при ошибках остаётся 1.0, поэтому контрольная сумма — единственный сигнал сбоя
-  без эталона. Провал суммы — повод проверить кропом/вручную, а не править цифры.
+  их по блокам страницы и перечитывает провалившиеся из кропа 800 dpi: Vision на
+  кривых цифрах нередко отдаёт confidence 1.0, поэтому контрольная сумма —
+  единственный надёжный сигнал сбоя без эталона; при исключении при чтении
+  confidence падает в 0.0, а не 1.0. Провал суммы — повод проверить кропом/вручную,
+  а не править цифры.
 - **Словарь и язык**: у `vision_blocks`/CLI есть `custom_words` (`--custom-words
   "КС-2,СМР,ООО Ромашка"`) и `auto_detect_language` (`--auto-lang`); порядок языков
   `ru-RU, en-US` — первый первичный.
@@ -193,9 +200,11 @@ indices must be integers, not 'str'`, `reading_order(blocks).split(...)` →
   31/36 → 35/36 (97 %), мусорных `00°0` по корпусу 30 → 8.
 - **Спасание неповёрнутых страниц с нулями (`_upright_rescue`)**: на сканах без
   `/Rotate` Vision тоже иногда превращает ряды `0,00` в `00°0` (таблицы с десятками
-  нулевых ячеек). Если базовое чтение дало мусорные токены (`_blocks_penalty ≥ 10`),
+  нулевых ячеек). Если базовое чтение дало мусорные токены (`_blocks_penalty()[0] > 0`;
+  score — лексикографическая пара `(garbage, low_confidence)`, не числовая сумма),
   страница перечитывается с подсказкой ориентации 180°, bbox переворачиваются
-  обратно (`_flip180_blocks`); побеждает вариант с меньшим penalty. Замер на 72
+  обратно (`_flip180_blocks`); побеждает вариант с меньшей парой. Низкая confidence
+  сама по себе rescue не запускает. Замер на 72
   отчётах 24.12.2026: мусорных токенов ~75 → единицы, и возвращаются суммы,
   которые терялись на 250 dpi (УрФУ, стр. 4: `2 774 809,92`). Лишний проход —
   только для страниц с мусором.
@@ -495,7 +504,8 @@ python3 /path/to/this/skill/scripts/eval_accuracy.py
 `page_blocks(path, page, dpi=250, rotate=0)`, `region_blocks(sub, path, page)`,
 `reading_order(blocks)`, `crop_ocr(...)`,
 `pdf_page_cgimage(...)`, `pdf_region_cgimage(...)`,
-`normalize_ocr_text(text)`, `fix_decimal_commas(text)`, `fix_number_token(token)`,
+`normalize_ocr_text(text)`, `fix_decimal_commas(text)`, `fix_company_prefixes(text)`,
+`fix_number_token(token)`,
 `check_inn/check_ogrn/check_snils/check_requisite`, `repair_requisites(path, page)`.
 CLI: `--pages` (1-based, страницы PDF и кадры изображений), `--force-ocr`,
 `--json`, `--raw`, `--workers`, `--dpi`,
