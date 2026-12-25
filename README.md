@@ -1,7 +1,8 @@
 # Apple Vision PDF OCR — a skill for agents (macOS only)
 
 A skill that teaches an AI agent to extract text from scanned PDFs and images with Apple Vision, plus a
-standalone script (`vision_ocr.py`) you can call directly. It works with any agent that can read `SKILL.md`
+standalone script (`vision_ocr.py`) you can call directly. Current version: **v1.9.5** (see `CHANGELOG.md`).
+It works with any agent that can read `SKILL.md`
 and run shell commands; the only hard requirement is macOS.
 
 🇬🇧 [English](#english) · 🇷🇺 [Русский](#русский)
@@ -23,11 +24,13 @@ joined by a tab.
 
 - **Page detection** — a page is OCR'd when its *visible* text layer has fewer than 40 characters, or covers
   under 1 % of a page that carries images. `--force-ocr` overrides the check.
-- **Accuracy first** — default render is 250 dpi: measured on 8-9 pt numeric tables, 150 dpi loses 1-2 % of
-  amounts (and reads `,08` as `.08` with confidence 1.0), 250 dpi reads them exactly at the same cost.
-  `--normalize` cleans numeric artifacts (`746 703.08` → `746 703,08`, `№`), and `check_inn` / `check_ogrn` /
-  `check_snils` / `repair_requisites()` validate requisites by checksum — the only failure signal that needs
-  no ground truth, because Vision confidence stays at 1.0 even on wrong digits.
+- **Accuracy first** — default render is 250 dpi. `eval_accuracy.py` builds each synthetic scan at the
+  same dpi it is read, compares CER without page markers and matches amounts as token multisets; on the
+  clean 8–9 pt fixture 150 and 250 dpi both read 100 % of amounts (on real pale scans low dpi can lose
+  characters — inspect `--manifest` results for your own documents). `--normalize` cleans numeric
+  artifacts (`746 703.08` → `746 703,08`, `№`, `Nº`), and `check_inn` / `check_ogrn` / `check_snils` /
+  `repair_requisites()` validate requisites by checksum — a failure signal that needs no ground truth,
+  because Vision confidence stays at 1.0 even on wrong digits.
 - **Vocabulary and language** — `--custom-words` passes a vocabulary (КС-2, СМР, names) to Vision;
   `--auto-lang` lets it detect the page language.
 - **Page `/Rotate` without resampling** — Quartz ignores `/Rotate`, and rotating the bitmap before OCR
@@ -38,7 +41,12 @@ joined by a tab.
 - **Orientation rescue on upright scans** — when the default read of an unrotated page contains
   `00°0`-style garbage tokens (dense `0,00` table cells), the page is re-read once with a 180°
   orientation hint and the cleaner result wins (boxes mapped back). On 72 real reports (24.12.2026):
-  garbage tokens 76 → 5, one amount lost at 250 dpi restored.
+  garbage tokens 76 → 0 after the company-prefix fix (`0O0`/`0О0`/`0ОO` → `ООО`, built into reading
+  order), one amount lost at 250 dpi restored.
+- **Deskew for wide tables** — `_estimate_row_slope()` measures scan skew from block centres and
+  `reading_order()` aligns rows before grouping; a 1–2° skew on a 13-column form otherwise mixes
+  adjacent rows. Verified on scanned КС-2 acts: «Итого прямые затраты» now pairs with 408,47 instead
+  of numbers from the next row.
 - **Split amounts glued by geometry** — amounts torn apart by narrow table cells or PDF text
   spans («6 931» / «148,97», «228» / «1797» / «,32») are reassembled from block bboxes only:
   same-line spans with a tiny x-gap (a fragment must already carry a space grouping or 4+ digits)
@@ -67,8 +75,9 @@ joined by a tab.
 - **Accuracy eval** — `scripts/eval_accuracy.py` measures CER and number exact-match across dpi on generated
   fixtures; `--manifest real.json` runs your own scanned PDFs against reference text.
 - **CLI** — `--pages 1-5,9` (PDF pages and image frames), `--force-ocr`, `--json` (per-page text, or blocks with bboxes and confidence),
-  `--raw`, `--workers`, `--dpi`. One bad file no longer aborts a batch, and files are dispatched by content,
-  not by extension.
+  `--raw`, `--workers`, `--dpi`, `--timeout SEC` (per-file watchdog: a hung Vision worker is killed and
+  retried once; default 180 s, `0` disables), `--version`. One bad file no longer aborts a batch, and
+  files are dispatched by content, not by extension.
 - **Video (frame-by-frame)** — Apple Vision has no video API, so `scripts/video_ocr.py` extracts frames every
   N seconds (ffmpeg, or the bundled Swift `AVAssetImageGenerator` helper when ffmpeg is absent), OCRs each
   frame and prints timestamped text: consecutive duplicate frames collapse, `--unique-lines` keeps only new
@@ -80,13 +89,14 @@ joined by a tab.
 ### Requirements
 
 - macOS (Apple Vision is a system framework; nothing else can run it)
-- System Python 3 with the pyobjc frameworks `Vision` and `Quartz`
+- Python 3.9+ with the pyobjc frameworks `Vision` and `Quartz`
 - PyMuPDF; Pillow only as a fallback for unusual image formats
 - Optional: numpy + Pillow for scan-skew measurement in `table_columns.py`
 - Optional: Swift toolchain (Xcode Command Line Tools) for structured tables (`vision_tables.py`)
 
 ```bash
-pip3 install pyobjc-framework-Vision pyobjc-framework-Quartz PyMuPDF Pillow
+python3 -m pip install -r requirements.txt
+# or: pip3 install pyobjc-framework-Vision pyobjc-framework-Quartz PyMuPDF Pillow numpy
 ```
 
 > In a sandboxed Python (for example an agent's in-process sandbox) pyobjc is usually unavailable — run the
@@ -161,7 +171,7 @@ for matched, lines in vision_ocr.crop_ocr("act.pdf", 0, "Итого", row=True, 
 ### Self-test
 
 ```bash
-python3 scripts/selftest.py         # full suite, ~10–15 s
+python3 scripts/selftest.py         # full suite, ~10–15 s (parent timeout 180 s kills a Vision deadlock)
 python3 scripts/eval_accuracy.py    # CER and number accuracy by dpi
 python3 scripts/selftest.py --keep  # keep the generated fixtures and print their path
 ```
@@ -187,9 +197,10 @@ python3 scripts/selftest.py --keep  # keep the generated fixtures and print thei
 
 ### Known limits
 
-- A scan rotated by 180° is read correctly, but line order comes out reversed — rotate it upright beforehand
-  (for matrix tables `table_columns.py` detects the flip and rotates the render itself).
-- On dense tables Vision occasionally drops a single small cell; verify totals arithmetically.
+- Handwritten dates and names may be misread (use `crop_ocr()` around the label at high dpi); on dense
+  tables Vision occasionally drops a single small cell or swaps a row — verify totals arithmetically.
+- `vision_tables.py --engine swift` (macOS 26+) may return 0 tables on rotated/dense scans; `--engine auto`
+  falls back to `table_columns.py`, and explicit `swift` now prints a warning.
 - A dense A4 page costs ~0.5 s (Vision dominates, the render is ~0.15 s), so four threads buy only a few
   percent; ~2.5 pages/s is a realistic figure.
 - `crop_ocr` holds ~25–30 MB RSS per call (Vision keeps the image of each request): for hundreds of crops run
@@ -198,6 +209,8 @@ python3 scripts/selftest.py --keep  # keep the generated fixtures and print thei
 ---
 
 ## Русский
+
+Текущая версия: **v1.9.5** (см. `CHANGELOG.md`).
 
 ### Что делает
 
@@ -212,11 +225,13 @@ python3 scripts/selftest.py --keep  # keep the generated fixtures and print thei
 
 - **Детект страницы** — страница уходит в OCR, если её *видимый* текстовый слой короче 40 символов или
   занимает меньше 1 % площади страницы с картинками. `--force-ocr` отключает проверку.
-- **Точность прежде всего** — рендер по умолчанию 250 dpi: замер на числовых таблицах 8–9 pt показал, что
-  150 dpi теряет 1–2 % сумм (и читает `,08` как `.08` при confidence 1.0), а 250 dpi читает все при той же
-  стоимости. `--normalize` чистит артефакты чисел (`746 703.08` → `746 703,08`, `№`), а `check_inn` /
-  `check_ogrn` / `check_snils` / `repair_requisites()` проверяют реквизиты по контрольной сумме — это
-  единственный сигнал ошибки без эталона, поскольку confidence у Vision остаётся 1.0 даже при неверных цифрах.
+- **Точность прежде всего** — рендер по умолчанию 250 dpi. `eval_accuracy.py` строит синтетический скан
+  на том же dpi, на котором читает, считает CER без маркеров страниц и сверяет суммы как токены; на
+  чистом образце 8–9 pt 150 и 250 dpi одинаково читают 100 % сумм (на реальных бледных сканах низкое
+  dpi может терять символы — смотрите `--manifest` на своих документах). `--normalize` чистит артефакты
+  чисел (`746 703.08` → `746 703,08`, `№`, `Nº`), а `check_inn` / `check_ogrn` / `check_snils` /
+  `repair_requisites()` проверяют реквизиты по контрольной сумме — сигнал ошибки без эталона, поскольку
+  confidence у Vision остаётся 1.0 даже при неверных цифрах.
 - **Словарь и язык** — `--custom-words` передаёт Vision словарь (КС-2, СМР, названия контрагентов);
   `--auto-lang` включает автоопределение языка страницы.
 - **/Rotate страниц без ресемплинга** — Quartz игнорирует `/Rotate`, а поворот битмапа перед OCR
@@ -227,13 +242,20 @@ python3 scripts/selftest.py --keep  # keep the generated fixtures and print thei
 - **Спасание неповёрнутых сканов с нулями** — если базовое чтение страницы без `/Rotate` даёт
   мусорные токены `00°0` (плотные таблицы из `0,00`), страница перечитывается один раз с подсказкой
   ориентации 180°, побеждает вариант чище (координаты переворачиваются обратно). Замер на 72
-  реальных отчётах (24.12.2026): мусорных токенов 76 → 5, возвращена сумма, потерянная на 250 dpi.
+  реальных отчётах (24.12.2026): мусорных токенов 76 → 0 после нормализации префикса ООО
+  (`0O0`/`0О0`/`0ОO` → `ООО`, встроена в reading order), возвращена сумма, потерянная на 250 dpi.
+- **Автокоррекция наклона строк (deskew)** — `_estimate_row_slope()` оценивает наклон по центрам
+  блоков, `reading_order()` выравнивает строки до группировки; при наклоне 1–2° на форме из 13 колонок
+  иначе смешиваются соседние строки. Проверено на сканах КС-2: «Итого прямые затраты» получает 408,47,
+  а не числа из следующей строки.
 - **Склейка разорванных сумм по геометрии** — суммы, разорванные узкими ячейками или спанами
   текстового слоя («6 931» / «148,97», «228» / «1797» / «,32»), склеиваются только по bbox:
   соседние спаны строки с минимальным x-зазором (фрагмент уже должен иметь разрядный пробел
   или 4+ цифры) либо один столбец с межстрочным зазором; результат обязан быть денежной записью.
   Разные ячейки не склеиваются (`12 / 34 / ,00` остаются раздельными). На корпусе 24.12.2026
   это нашло две последние эталонные суммы (ЮУрГУ, СПбГУ).
+- **Префикс ООО (нормализация OCR)**: смешанные токены `0O0`/`0О0`/`0ОO` → `ООО`
+  автоматически (и в `--normalize`); чисто цифровые `000` в суммах (`8 000 000,00`) не трогаются.
 - **Картинки** — любой растровый формат, который декодирует ImageIO по содержимому: PNG, JPEG, TIFF
   (многостраничный), HEIC/HEIF, GIF, BMP, ICO/ICNS (берётся крупнейший кадр), WebP, JP2, PSD, TGA;
   Pillow — fallback для форматов, которые ImageIO не открыл. EXIF-ориентация фото передаётся Vision
@@ -271,13 +293,14 @@ python3 scripts/selftest.py --keep  # keep the generated fixtures and print thei
 ### Требования
 
 - macOS (Apple Vision — системный фреймворк, вне macOS работать не будет)
-- Системный Python 3 с pyobjc-фреймворками `Vision` и `Quartz`
+- Python 3.9+ с pyobjc-фреймворками `Vision` и `Quartz`
 - PyMuPDF; Pillow — только как fallback для редких форматов картинок
 - Опционально: numpy + Pillow для измерения наклона в `table_columns.py`
 - Опционально: Swift (Xcode Command Line Tools) для структурных таблиц (`vision_tables.py`)
 
 ```bash
-pip3 install pyobjc-framework-Vision pyobjc-framework-Quartz PyMuPDF Pillow
+python3 -m pip install -r requirements.txt
+# or: pip3 install pyobjc-framework-Vision pyobjc-framework-Quartz PyMuPDF Pillow numpy
 ```
 
 > В песочнице Python (например, внутрипроцессный sandbox агента) pyobjc обычно нет — запускайте скрипты
@@ -352,7 +375,7 @@ for matched, lines in vision_ocr.crop_ocr("акт.pdf", 0, "Итого", row=Tru
 ### Самопроверка
 
 ```bash
-python3 scripts/selftest.py         # весь набор проверок, ~10–15 с
+python3 scripts/selftest.py         # весь набор проверок, ~10–15 с (родительский таймаут 180 с убьёт дедлок Vision)
 python3 scripts/eval_accuracy.py    # CER и точность чисел по dpi
 python3 scripts/selftest.py --keep  # оставить сгенерированные образцы и напечатать путь
 ```
@@ -385,11 +408,13 @@ python3 scripts/selftest.py --keep  # оставить сгенерирован�
   лишь единицы процентов; реалистичная цифра — ~2.5 страницы/с.
 - `crop_ocr` держит ~25–30 МБ RSS на вызов (Vision удерживает изображение каждого запроса): сотни кропов
   гоняйте по документам или диапазонам страниц (`--pages`), а не одним пакетом.
+- Рукописные даты и ФИО могут распознаваться неверно (используйте `crop_ocr()` по метке на высоком dpi);
+  на плотных таблицах Vision иногда теряет мелкую ячейку или путает строку — итоги проверяйте арифметикой.
+- `vision_tables.py --engine swift` (macOS 26+) может вернуть 0 таблиц на повёрнутом/плотном скане;
+  `--engine auto` откатывается на `table_columns.py`, явный `swift` теперь печатает предупреждение.
 
 ---
 
 ## License / Лицензия
 
 MIT — use as-is. / Использовать как есть.
-
-- **Префикс ООО**: смешанные OCR-токены `0O0`/`0О0`/`0ОO` → `ООО` (автоматически, и в `normalize_ocr_text`); суммы `8 000 000,00` не трогаются.

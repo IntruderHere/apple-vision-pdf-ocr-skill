@@ -200,6 +200,21 @@ def run_cli_checks(paths, outdir):
           pages_out.returncode == 1 and 'selects no pages' in pages_out.stderr,
           pages_out.stderr.strip()[:100])
     fake = subprocess.run([sys.executable, cli, fake_pdf], capture_output=True, text=True)
+    ver = subprocess.run([sys.executable, cli, '--version'],
+                         capture_output=True, text=True, timeout=30)
+    check('CLI: --version печатает версию', ver.returncode == 0
+          and '1.9.5' in ver.stdout and 'Traceback' not in ver.stderr,
+          (ver.stdout or ver.stderr).strip())
+    tiny = subprocess.run([sys.executable, cli, paths['scan_pdf'],
+                           '--timeout', '0.001', '--json'],
+                          capture_output=True, text=True, timeout=30)
+    try:
+        tiny_ok = bool(json.loads(tiny.stdout)[0].get('error'))
+    except Exception:                        # noqa: BLE001
+        tiny_ok = False
+    check('CLI: watchdog убивает зависший воркер и отдаёт JSON-ошибку',
+          tiny.returncode == 1 and tiny_ok and 'timed out' in tiny.stderr,
+          f'rc={tiny.returncode} err={(tiny.stderr or "")[:120]}')
     check('CLI: PNG с именем .pdf распознаётся как картинка',
           fake.returncode == 0 and 'Всего к оплате' in fake.stdout,
           (fake.stdout or fake.stderr).strip()[:100])
@@ -755,5 +770,32 @@ def main():
     return 0
 
 
+def _run_watched():
+    """Re-exec the suite under a parent timeout so a Vision deadlock cannot hang CI.
+
+    The library phase runs Vision in-process; if VNRecognizeTextRequest deadlocks
+    the child is killed after VISION_SELFTEST_TIMEOUT (default 180 s) and the
+    parent exits 124. Set VISION_SELFTEST_TIMEOUT=0 to disable the wrapper.
+    """
+    if os.environ.get('VISION_SELFTEST_CHILD') == '1':
+        return main()
+    try:
+        timeout = float(os.environ.get('VISION_SELFTEST_TIMEOUT', '180'))
+    except ValueError:
+        timeout = 180.0
+    if timeout <= 0:
+        return main()
+    env = dict(os.environ, VISION_SELFTEST_CHILD='1')
+    try:
+        proc = subprocess.run(
+            [sys.executable, os.path.abspath(__file__), *sys.argv[1:]],
+            env=env, timeout=timeout)
+        return proc.returncode
+    except subprocess.TimeoutExpired:
+        print(f'\nFAIL  selftest: timed out after {timeout:g}s — possible Vision '
+              f'deadlock; worker killed', file=sys.stderr)
+        return 124
+
+
 if __name__ == '__main__':
-    sys.exit(main())
+    sys.exit(_run_watched())

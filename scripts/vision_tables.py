@@ -165,6 +165,10 @@ def main():
 
     started = time.time()
     tables, text, engine = page_tables(a.pdf, a.page - 1, a.dpi, a.engine)
+    if a.engine == 'swift' and not tables:
+        print('warning: swift RecognizeDocumentsRequest вернул 0 таблиц '
+              '(повёрнутый/плотный скан?); используйте --engine columns или auto',
+              file=sys.stderr)
     if a.json:
         print(json.dumps({'page': a.page, 'engine': engine,
                           'tables': tables, 'text': text},

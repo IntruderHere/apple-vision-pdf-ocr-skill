@@ -5,7 +5,7 @@ Usage:
     python3 vision_ocr.py FILE [FILE...] [--workers N] [--dpi 250]
                                [--force-ocr] [--pages 1-5,9] [--raw] [--json]
                                [--normalize] [--custom-words "КС-2,СМР"]
-                               [--auto-lang]
+                               [--auto-lang] [--timeout 180] [--version]
 
 - PDF: a page goes to Vision unless it has a *readable* text layer: the layer
   must be visible (not render-mode-3 / white watermark text, as EDMS and
@@ -18,8 +18,8 @@ Usage:
 - Output: text in reading order — blocks of one visual line are joined by a
   tab, lines run top to bottom. '--- page N ---' markers for PDFs, per-page
   '[OCR ERROR ...]' markers on failure.
-- Default render is 250 dpi (DEFAULT_DPI): 150 dpi loses 1-2 % of amounts on
-  8-9 pt tables; 250 reads them exactly at the same cost.
+- Default render is 250 dpi (DEFAULT_DPI); eval_accuracy.py can compare
+  scan/render dpi on fixtures (the scan is built at the same dpi it is read).
 - [--normalize] fixes numeric artifacts (746 703.08 → 746 703,08, №).
   Checksum helpers (check_inn, check_ogrn, check_snils, repair_requisites)
   validate requisites without ground truth.
@@ -31,10 +31,13 @@ import json
 import os
 import platform
 import re
+import subprocess
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+
+__version__ = '1.9.5'
 
 import fitz
 
@@ -769,6 +772,10 @@ def _estimate_row_slope(blocks):
     """
     if len(blocks) < 10:
         return 0.0
+    if len(blocks) > 140:
+        # bounded cost: dense pages with 500+ blocks -> <= ~10k pairs * 61
+        step = max(1, len(blocks) // 140)
+        blocks = blocks[::step][:140]
     hs = sorted(b['h'] for b in blocks)
     tol = max(0.003, 0.35 * hs[len(hs) // 2])
     pts = [(b['x'] + b['w'] / 2.0, b['y'] + b['h'] / 2.0) for b in blocks]
@@ -1713,6 +1720,104 @@ def _positive_int(value):
     return number
 
 
+def _nonnegative_float(value):
+    try:
+        number = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f'not a number: {value!r}')
+    if number < 0:
+        raise argparse.ArgumentTypeError(f'must be >= 0, got {number}')
+    return number
+
+
+def _child_command(args, path):
+    cmd = [sys.executable, os.path.abspath(__file__)]
+    if args.workers is not None:
+        cmd += ['--workers', str(args.workers)]
+    if args.dpi != DEFAULT_DPI:
+        cmd += ['--dpi', str(args.dpi)]
+    if args.force_ocr:
+        cmd += ['--force-ocr']
+    if args.pages is not None:
+        cmd += ['--pages', str(args.pages)]
+    if args.custom_words:
+        cmd += ['--custom-words', args.custom_words]
+    if args.auto_lang:
+        cmd += ['--auto-lang']
+    if args.normalize:
+        cmd += ['--normalize']
+    if args.raw:
+        cmd += ['--raw']
+    if args.json:
+        cmd += ['--json']
+    cmd += ['--', path]
+    return cmd
+
+
+def _main_isolated(args):
+    """Run each file in a child process with a hard timeout (Vision can hang).
+
+    A semaphore deadlock inside VNRecognizeTextRequest cannot be interrupted in
+    Python; the parent kills the stuck child after --timeout seconds, retries
+    once, and either reports the file as error (JSON) or exits non-zero.
+    """
+    payload = []
+    exit_code = 0
+    env = dict(os.environ, VISION_OCR_CHILD='1')
+    for path in args.files:
+        if len(args.files) > 1 and not args.json:
+            print(f'=== FILE: {path} ===')
+        accepted = False
+        stdout = ''
+        for attempt in (1, 2):
+            try:
+                proc = subprocess.run(_child_command(args, path),
+                                      capture_output=True, text=True,
+                                      timeout=args.timeout, env=env)
+            except subprocess.TimeoutExpired:
+                print(f'warning: {path}: OCR timed out after {args.timeout:g}s '
+                      f'(attempt {attempt}/2); killing hung worker',
+                      file=sys.stderr)
+                continue
+            if proc.stderr:
+                sys.stderr.write(proc.stderr)
+            stdout = proc.stdout
+            if proc.returncode == 0:
+                exit_code = max(exit_code, 0)
+                accepted = True
+                break
+            if proc.returncode > 0:
+                # normal error (bad PDF, page errors with valid JSON output)
+                exit_code = 1
+                accepted = True
+                break
+            # killed by a signal (crash): retry once
+        if not accepted:
+            msg = (f'ERROR {path}: OCR timed out after {args.timeout:g}s '
+                   f'(retried; Vision worker appears hung)')
+            print(msg, file=sys.stderr)
+            exit_code = 1
+            if args.json:
+                payload.append({'file': path, 'error': msg})
+            continue
+        if args.json:
+            try:
+                payload.extend(json.loads(stdout))
+            except Exception as exc:                    # noqa: BLE001
+                msg = f'ERROR {path}: child produced invalid JSON: {exc}'
+                print(msg, file=sys.stderr)
+                payload.append({'file': path, 'error': str(exc)})
+                exit_code = 1
+        else:
+            sys.stdout.write(stdout)
+            if stdout and not stdout.endswith('\n'):
+                sys.stdout.write('\n')
+            sys.stdout.flush()
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    sys.exit(exit_code)
+
+
 def _looks_like_pdf(path):
     """PDF by content, not by extension: a PNG named .pdf is still an image."""
     try:
@@ -1746,12 +1851,25 @@ def main():
                     help='keep Vision block order instead of reading order (text output only)')
     ap.add_argument('--json', action='store_true',
                     help='emit JSON: per-page text or blocks with bboxes')
+    ap.add_argument('--timeout', type=_nonnegative_float, default=180.0,
+                    help='per-file watchdog timeout in seconds (default 180; 0 disables); '
+                         'a hung Vision worker is killed and retried once')
+    ap.add_argument('--version', action='version',
+                    version=f'%(prog)s {__version__}')
     args = ap.parse_args()
     words = [w.strip() for w in (args.custom_words or '').split(',') if w.strip()]
     vkw = dict(custom_words=words or None, auto_detect_language=args.auto_lang)
 
     if platform.system() != 'Darwin':
         sys.exit('Apple Vision is available on macOS only.')
+
+    if (args.json and (args.normalize or args.raw)
+            and os.environ.get('VISION_OCR_CHILD') != '1'):
+        print('note: --normalize/--raw apply to text output only; '
+              'ignored with --json (use the CLI text mode or normalize blocks yourself)',
+              file=sys.stderr)
+    if args.timeout > 0 and os.environ.get('VISION_OCR_CHILD') != '1':
+        _main_isolated(args)
 
     payload = []
     errors = []

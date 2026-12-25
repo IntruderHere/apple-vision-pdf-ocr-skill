@@ -1,0 +1,36 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  selftest:
+    runs-on: macos-14
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install -r requirements.txt
+      - name: Syntax check
+        run: python3 -m py_compile vision_ocr.py scripts/*.py
+      - name: Version
+        run: python3 vision_ocr.py --version
+      - name: Self-test (watchdog wrapper)
+        run: |
+          python3 - <<'PY'
+          import subprocess, sys, time
+          p = subprocess.Popen([sys.executable, '-u', 'scripts/selftest.py'])
+          try:
+              rc = p.wait(timeout=600)
+          except subprocess.TimeoutExpired:
+              p.kill()
+              print('selftest timed out after 600s (possible Vision deadlock)', file=sys.stderr)
+              sys.exit(124)
+          sys.exit(rc)
+          PY

@@ -1,0 +1,7 @@
+# Runtime dependencies (macOS only; Apple Vision/Quartz are system frameworks)
+pyobjc-framework-Vision>=10.0
+pyobjc-framework-Quartz>=10.0
+PyMuPDF>=1.24.0
+Pillow>=10.0.0
+# Optional: scan-skew measurement in scripts/table_columns.py
+numpy>=1.24.0
