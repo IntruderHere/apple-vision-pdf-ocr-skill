@@ -1,7 +1,7 @@
 # AV OCR — a skill for agents (macOS only)
 
 A skill that teaches an AI agent to extract text from scanned PDFs, images and video frames with Apple Vision,
-plus a standalone script (`vision_ocr.py`) you can call directly. Current version: **v1.9.8** (see `CHANGELOG.md`).
+plus a standalone script (`vision_ocr.py`) you can call directly. Current version: **v1.9.9** (see `CHANGELOG.md`).
 It works with any agent that can read `SKILL.md`
 and run shell commands; the only hard requirement is macOS.
 
@@ -27,8 +27,8 @@ joined by a tab.
 - **Accuracy first** — default render is 250 dpi. `eval_accuracy.py` builds each synthetic scan at the
   same dpi it is read, compares CER without page markers and matches amounts as token multisets; on the
   clean 8–9 pt fixture 150 and 250 dpi both read 100 % of amounts (on real pale scans low dpi can lose
-  characters — inspect `--manifest` results for your own documents). `--normalize` cleans numeric
-  artifacts (`746 703.08` → `746 703,08`, `№`, `Nº`), and `check_inn` / `check_ogrn` / `check_snils` /
+  characters — inspect `--manifest` results for your own documents). text output already converts decimal dots to commas (`746 703.08` → `746 703,08`, including table cells `0.00`/`7.50`);
+  `--normalize` additionally cleans `№`/`Nº` and ООО-prefix, and `--raw` disables both; `check_inn` / `check_ogrn` / `check_snils` /
   `repair_requisites()` validate requisites by checksum — a failure signal that needs no ground truth,
   because Vision confidence stays at 1.0 even on wrong digits.
 - **Vocabulary and language** — `--custom-words` passes a vocabulary (КС-2, СМР, names) to Vision;
@@ -214,7 +214,7 @@ python3 scripts/selftest.py --keep  # keep the generated fixtures and print thei
 
 ## Русский
 
-Текущая версия: **v1.9.8** (см. `CHANGELOG.md`).
+Текущая версия: **v1.9.9** (см. `CHANGELOG.md`).
 
 ### Что делает
 
@@ -232,8 +232,8 @@ python3 scripts/selftest.py --keep  # keep the generated fixtures and print thei
 - **Точность прежде всего** — рендер по умолчанию 250 dpi. `eval_accuracy.py` строит синтетический скан
   на том же dpi, на котором читает, считает CER без маркеров страниц и сверяет суммы как токены; на
   чистом образце 8–9 pt 150 и 250 dpi одинаково читают 100 % сумм (на реальных бледных сканах низкое
-  dpi может терять символы — смотрите `--manifest` на своих документах). `--normalize` чистит артефакты
-  чисел (`746 703.08` → `746 703,08`, `№`, `Nº`), а `check_inn` / `check_ogrn` / `check_snils` /
+  dpi может терять символы — смотрите `--manifest` на своих документах). текстовый вывод уже меняет десятичные точки на запятые (`746 703.08` → `746 703,08`, включая табличные `0.00`/`7.50`);
+  `--normalize` дополнительно чистит `№`/`Nº` и префикс ООО, `--raw` отключает оба; `check_inn` / `check_ogrn` / `check_snils` /
   `repair_requisites()` проверяют реквизиты по контрольной сумме — сигнал ошибки без эталона, поскольку
   confidence у Vision остаётся 1.0 даже при неверных цифрах.
 - **Словарь и язык** — `--custom-words` передаёт Vision словарь (КС-2, СМР, названия контрагентов);

@@ -2,7 +2,7 @@
 name: av-ocr
 display-name: AV OCR
 description: OCR сканов PDF и картинок через Apple Vision (macOS).
-version: "1.9.8"
+version: "1.9.9"
 author: ivan
 license: MIT
 platforms: [macos]
@@ -275,6 +275,8 @@ indices must be integers, not 'str'`, `reading_order(blocks).split(...)` →
   на скане; первое число и есть точность OCR.
 
 Полный рецепт с числами и командами — `references/real-scan-accuracy.md`.
+
+Сравнение с аналогами (mac-ocr, ocrmac, Tesseract) на одних и тех же PDF, методика честного замера по времени и ловушки парсинга — `references/benchmarking-against-alternatives.md`.
 
 ## Подводные камни pyobjc (важно!)
 

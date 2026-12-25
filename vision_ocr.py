@@ -20,7 +20,8 @@ Usage:
   '[OCR ERROR ...]' markers on failure.
 - Default render is 250 dpi (DEFAULT_DPI); eval_accuracy.py can compare
   scan/render dpi on fixtures (the scan is built at the same dpi it is read).
-- [--normalize] fixes numeric artifacts (746 703.08 → 746 703,08, №).
+- Text output fixes decimal dots to commas by default (746 703.08 → 746 703,08);
+  [--normalize] also fixes NBSP, № and ООО-prefix artifacts; [--raw] disables both.
   Checksum helpers (check_inn, check_ogrn, check_snils, repair_requisites)
   validate requisites without ground truth.
 """
@@ -37,7 +38,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 
-__version__ = '1.9.8'
+__version__ = '1.9.9'
 
 import fitz
 
@@ -1072,6 +1073,7 @@ def ocr_pdf(path, dpi=DEFAULT_DPI, workers=None, progress=None, force_ocr=False,
             force_ocr=force_ocr, pages=pages, languages=languages,
             custom_words=custom_words, auto_detect_language=auto_detect_language):
         body = '\n'.join(reading_order(payload)) if kind == 'blocks' else payload
+        body = fix_decimal_commas(body)
         out.append(f'--- page {page_no} ---\n{body}')
     return '\n\n'.join(out)
 
@@ -1439,12 +1441,19 @@ def main():
                             text = '\n'.join(lines)
                             if args.normalize:
                                 text = normalize_ocr_text(text)
+                            elif not args.raw:
+                                text = fix_decimal_commas(text)
                             rendered.append(f'--- page {page_no} ---\n' + text)
                     elif args.json:
                         key = 'error' if kind == 'error' else 'text'
                         rendered.append({'page': page_no, key: body})
                     else:
-                        text = normalize_ocr_text(body) if args.normalize else body
+                        if args.normalize:
+                            text = normalize_ocr_text(body)
+                        elif not args.raw:
+                            text = fix_decimal_commas(body)
+                        else:
+                            text = body
                         rendered.append(f'--- page {page_no} ---\n{text}')
                 if args.json:
                     payload.append({'file': f, 'pages': rendered})
@@ -1468,6 +1477,8 @@ def main():
                                          else reading_order(blocks))
                         if args.normalize:
                             text = normalize_ocr_text(text)
+                        elif not args.raw:
+                            text = fix_decimal_commas(text)
                         parts.append(f'--- page {idx} ---\n{text}' if multi else text)
                     if len(args.files) > 1:
                         print(f'=== FILE: {f} ===')

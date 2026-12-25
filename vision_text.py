@@ -33,6 +33,19 @@ _DOT_LABEL_BEFORE = re.compile(
     r'(?:^|[\s(])(?:п\.?|пункт|разд\.?|раздел|рис\.?|табл\.?|версия|вер\.?|'
     r'ГОСТ|ст\.?|№|вып\.?|прил\.?)\s*$', re.IGNORECASE)
 _DOT_MONEY_CONTEXT = re.compile(r'(?:руб|₽|RUB|итого|всего|сумм)', re.IGNORECASE)
+_TABLE_DECIMAL = re.compile(r'(?:(?<=^)|(?<=[\n\t|])|(?<= {2}))(\d{1,7})\.(\d{2})(?=\t|\n|$| {2}|\||₽|руб(?![а-яА-Я]))', re.MULTILINE)
+_ZERO_DECIMAL = re.compile(r'(?<![\d.])0{1,2}\.00(?![\d.])')
+
+
+def _fix_table_dots(text):
+    """Table-cell decimals (`0.00`, `330319.97`, `1000000.00`) -> comma.
+
+    Only cells bounded by tab/newline/pipe/double-space/currency/dash are
+    touched; dates with a year (28.08.2026) and `20.26 г.` stay as dots.
+    """
+    return _TABLE_DECIMAL.sub(lambda m: f'{m.group(1)},{m.group(2)}', text)
+
+
 _NO_RE = re.compile(r'(?<![A-Za-zА-Яа-яЁё])N\s*[ºoоO0](?![а-яёa-zА-ЯЁё])')
 _CONFUSABLE = str.maketrans({'О': '0', 'о': '0', 'O': '0', 'o': '0',
                              'З': '3', 'з': '3', 'І': '1', 'I': '1', 'l': '1'})
@@ -59,7 +72,9 @@ def fix_decimal_commas(text):
             return f'{m.group(1)},{m.group(2)}'
         return m.group(0)
 
-    return _DECIMAL_DOT_BARE.sub(bare, text)
+    text = _DECIMAL_DOT_BARE.sub(bare, text)
+    text = _fix_table_dots(text)
+    return _ZERO_DECIMAL.sub(lambda m: m.group(0).replace('.', ','), text)
 
 
 def normalize_ocr_text(text):

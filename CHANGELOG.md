@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.9.9 — 2026-12-25
+
+- Decimal commas by default in text output: `fix_decimal_commas` is applied in
+  `ocr_pdf()` and CLI text mode unless `--raw`; `--normalize` adds NBSP/№/ООО fixes.
+- `fix_decimal_commas` now also converts table cells (`0.00`, `7.50`, `330319.97`,
+  `1000000.00`, `00.00₽`) while leaving dates (`28.08.2026`, `29.06 2026`) and
+  `20.26 г.` untouched; selftest 83 PASS.
+
 ## v1.9.8 — 2026-12-25
 
 - Skill renamed to `av-ocr`; SKILL name/display-name, local paths, README (RU/EN),

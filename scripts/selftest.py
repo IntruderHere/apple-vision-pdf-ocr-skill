@@ -203,7 +203,7 @@ def run_cli_checks(paths, outdir):
     ver = subprocess.run([sys.executable, cli, '--version'],
                          capture_output=True, text=True, timeout=30)
     check('CLI: --version печатает версию', ver.returncode == 0
-          and '1.9.8' in ver.stdout and 'Traceback' not in ver.stderr,
+          and '1.9.9' in ver.stdout and 'Traceback' not in ver.stderr,
           (ver.stdout or ver.stderr).strip())
     tiny = subprocess.run([sys.executable, cli, paths['scan_pdf'],
                            '--timeout', '0.001', '--json'],
@@ -545,6 +545,11 @@ def main():
     check('fix_decimal_commas: версии/пункты не тронуты',
           vision_ocr.fix_decimal_commas('версия 1.10, п. 3.10, раздел 12.05') ==
           'версия 1.10, п. 3.10, раздел 12.05')
+    check('fix_decimal_commas: табличные ячейки 0.00/7.50 и крупные суммы',
+          vision_ocr.fix_decimal_commas('0,00\t7.50\t330319.97\t28.08.2026\t20.26 г.') ==
+          '0,00\t7,50\t330319,97\t28.08.2026\t20.26 г.')
+    check('fix_decimal_commas: нулевая ячейка без таба',
+          vision_ocr.fix_decimal_commas('0.00 ₽ и 0.005') == '0,00 ₽ и 0.005')
     check('fix_company_prefixes: 0O0/0О0/0ОO → ООО, суммы не тронуты',
           vision_ocr.fix_company_prefixes('0O0 «KHC» 0О0 «ГК» 0ОO «MTC» 8 000 000,00 000 «ГК»')
           == 'ООО «KHC» ООО «ГК» ООО «MTC» 8 000 000,00 000 «ГК»')
