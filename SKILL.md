@@ -2,7 +2,7 @@
 name: apple-vision-pdf-ocr
 display-name: Apple Vision PDF OCR
 description: OCR сканов PDF и картинок через Apple Vision (macOS).
-version: "1.9.5"
+version: "1.9.6"
 author: ivan
 license: MIT
 platforms: [macos]

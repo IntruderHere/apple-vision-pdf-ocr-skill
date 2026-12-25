@@ -37,7 +37,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 
-__version__ = '1.9.5'
+__version__ = '1.9.6'
 
 import fitz
 
@@ -1381,8 +1381,8 @@ def _parse_pages(spec, page_count):
     if not isinstance(spec, str):
         try:
             wanted = {int(p) for p in spec}
-        except (TypeError, ValueError):
-            raise ValueError(f'bad --pages iterable: {spec!r}')
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f'bad --pages iterable: {spec!r}') from exc
         if not wanted:
             return set(range(1, page_count + 1))
         bad = sorted(p for p in wanted if p < 1 or p > page_count)
@@ -1406,8 +1406,8 @@ def _parse_pages(spec, page_count):
                 wanted.update(range(start, stop + 1))
             else:
                 wanted.add(int(chunk))
-        except ValueError:
-            raise ValueError(f'bad --pages chunk {chunk!r}; expected e.g. "1-5,9"')
+        except ValueError as exc:
+            raise ValueError(f'bad --pages chunk {chunk!r}; expected e.g. "1-5,9"') from exc
     if not wanted:
         return set(range(1, page_count + 1))
     return {p for p in wanted if 1 <= p <= page_count}
@@ -1713,8 +1713,8 @@ def ocr_image(path, pages=None, min_confidence=0.0, **kw):
 def _positive_int(value):
     try:
         number = int(value)
-    except ValueError:
-        raise argparse.ArgumentTypeError(f'not an integer: {value!r}')
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f'not an integer: {value!r}') from exc
     if number <= 0:
         raise argparse.ArgumentTypeError(f'must be > 0, got {number}')
     return number
@@ -1723,8 +1723,8 @@ def _positive_int(value):
 def _nonnegative_float(value):
     try:
         number = float(value)
-    except ValueError:
-        raise argparse.ArgumentTypeError(f'not a number: {value!r}')
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f'not a number: {value!r}') from exc
     if number < 0:
         raise argparse.ArgumentTypeError(f'must be >= 0, got {number}')
     return number

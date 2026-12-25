@@ -1,7 +1,7 @@
 # Apple Vision PDF OCR — a skill for agents (macOS only)
 
 A skill that teaches an AI agent to extract text from scanned PDFs and images with Apple Vision, plus a
-standalone script (`vision_ocr.py`) you can call directly. Current version: **v1.9.5** (see `CHANGELOG.md`).
+standalone script (`vision_ocr.py`) you can call directly. Current version: **v1.9.6** (see `CHANGELOG.md`).
 It works with any agent that can read `SKILL.md`
 and run shell commands; the only hard requirement is macOS.
 
@@ -210,7 +210,7 @@ python3 scripts/selftest.py --keep  # keep the generated fixtures and print thei
 
 ## Русский
 
-Текущая версия: **v1.9.5** (см. `CHANGELOG.md`).
+Текущая версия: **v1.9.6** (см. `CHANGELOG.md`).
 
 ### Что делает
 

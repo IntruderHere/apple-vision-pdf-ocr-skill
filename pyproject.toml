@@ -1,6 +1,6 @@
 [project]
 name = "apple-vision-pdf-ocr-skill"
-version = "1.9.5"
+version = "1.9.6"
 description = "Apple Vision OCR for PDFs, images and video frames (macOS skill + CLI)"
 readme = "README.md"
 license = { text = "MIT" }

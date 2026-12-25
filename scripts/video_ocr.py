@@ -15,7 +15,6 @@ Vision умеет распознавать текст только на изоб
 import argparse
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -189,7 +188,7 @@ def select_output(results, dedupe=True, unique_lines=False, keep_empty=False):
             last_key = key
         if unique_lines:
             new_lines = []
-            for line in (l.strip() for l in item['text'].splitlines()):
+            for line in (ln.strip() for ln in item['text'].splitlines()):
                 if not line:
                     continue
                 k = line.lower()

@@ -19,6 +19,10 @@ jobs:
           python3 -m pip install -r requirements.txt
       - name: Syntax check
         run: python3 -m py_compile vision_ocr.py scripts/*.py
+      - name: Lint (ruff)
+        run: |
+          python3 -m pip install ruff
+          python3 -m ruff check vision_ocr.py scripts/*.py
       - name: Version
         run: python3 vision_ocr.py --version
       - name: Self-test (watchdog wrapper)

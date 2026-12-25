@@ -203,7 +203,7 @@ def run_cli_checks(paths, outdir):
     ver = subprocess.run([sys.executable, cli, '--version'],
                          capture_output=True, text=True, timeout=30)
     check('CLI: --version печатает версию', ver.returncode == 0
-          and '1.9.5' in ver.stdout and 'Traceback' not in ver.stderr,
+          and '1.9.6' in ver.stdout and 'Traceback' not in ver.stderr,
           (ver.stdout or ver.stderr).strip())
     tiny = subprocess.run([sys.executable, cli, paths['scan_pdf'],
                            '--timeout', '0.001', '--json'],
@@ -414,7 +414,7 @@ def main():
     for line in c_out.splitlines():
         if line.startswith('FAIL  '):
             FAILED.append(line[6:].split(' — ')[0].strip())
-    if c_rc != 0 and not any(l.startswith('FAIL  ') for l in c_out.splitlines()):
+    if c_rc != 0 and not any(ln.startswith('FAIL  ') for ln in c_out.splitlines()):
         FAILED.append(f'CLI-фаза не завершилась (код {c_rc}): {c_err[-120:]}')
     font = mts._font()
 
