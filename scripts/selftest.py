@@ -256,11 +256,18 @@ def main():
     # --- 7. CLI: таблица по метке и JSON
     row = subprocess.run(
         [sys.executable, os.path.join(_HERE, 'vision_table_row.py'),
-         paths['scan_pdf'], '--page', '0', '--label', 'Всего к оплате'],
+         paths['scan_pdf'], '--page', '1', '--label', 'Всего к оплате'],
         capture_output=True, text=True)
     check('vision_table_row читает строку',
           row.returncode == 0 and row.stdout.startswith('Всего к оплате | '),
           (row.stdout or row.stderr).strip()[:120])
+    row0 = subprocess.run(
+        [sys.executable, os.path.join(_HERE, 'vision_table_row.py'),
+         paths['scan_pdf'], '--page', '0', '--label', 'Всего к оплате'],
+        capture_output=True, text=True)
+    check('vision_table_row: --page 0 отклонён (нумерация с 1)',
+          row0.returncode != 0 and '1-based' in row0.stderr,
+          (row0.stderr or '').strip()[:120])
 
     js = subprocess.run(
         [sys.executable, os.path.join(_SKILL_DIR, 'vision_ocr.py'),
@@ -297,6 +304,86 @@ def main():
     check('CLI: PNG с именем .pdf распознаётся как картинка',
           fake.returncode == 0 and 'Всего к оплате' in fake.stdout,
           (fake.stdout or fake.stderr).strip()[:100])
+
+    # --- 9. матричная таблица: столбцы и строка ИТОГО по координатам
+    import make_test_scan as _mts
+    font = _mts._font()
+    mt = fitz.open()
+    page = mt.new_page(width=700, height=400)
+    page.insert_font(fontname='F1', fontfile=font)
+    page.insert_text((30, 30), 'Таблица 2. Сведения о расходах', fontname='F1', fontsize=12)
+    heads = [('Всего', 300), ('АО «Альфа»', 380), ('ООО «Бета»', 470),
+             ('ООО «Гамма»', 560), ('ИТОГО', 640)]
+    for text, x in heads:
+        page.insert_text((x, 60), text, fontname='F1', fontsize=9)
+    rows = [('1.', 'Оплата труда', '0,00', '0,00', '0,00', '0,00'),
+            ('2.', 'Материально-техническая', '3 500,00', '1 000,00', '2 000,00', '500,00'),
+            ('ИТОГО', '', '3 500,00', '1 000,00', '2 000,00', '500,00')]
+    for i, (num, name, total, a, b, c) in enumerate(rows):
+        y = 100 + i * 40
+        page.insert_text((30, y), num, fontname='F1', fontsize=9)
+        page.insert_text((60, y), name, fontname='F1', fontsize=9)
+        for x, v in ((300, total), (380, a), (470, b), (560, c), (640, total)):
+            page.insert_text((x, y), v, fontname='F1', fontsize=9)
+    mt_png = os.path.join(outdir, 'matrix.png')
+    mt.load_page(0).get_pixmap(dpi=200, alpha=False).save(mt_png)
+    mt_scan = fitz.open()
+    page = mt_scan.new_page(width=700, height=400)
+    page.insert_image(page.rect, filename=mt_png)
+    mt_scan.save(os.path.join(outdir, 'matrix.pdf'))
+    mt_scan.close()
+    mt.close()
+
+    # анализ — отдельным процессом: в одном процессе после десятков
+    # PDF→PNG→CGImage циклов Vision начинает «висеть»
+    tc = subprocess.run([sys.executable, os.path.join(_HERE, 'table_columns.py'),
+                         os.path.join(outdir, 'matrix.pdf'), '--page', '1', '--json'],
+                        capture_output=True, text=True, timeout=120)
+    try:
+        data = json.loads(tc.stdout)
+    except Exception as exc:                     # noqa: BLE001
+        data = {}
+        check('table_columns: JSON разбирается', False, f'{exc}: {tc.stderr[:80]}')
+    if data:
+        check('table_columns: JSON разбирается', True)
+        tot = [r for r in data['rows'] if r['sum_ok']]
+        check('table_columns: находит строку ИТОГО по сумме', bool(tot),
+              str([r['cells'] for r in tot])[:160])
+        cells = [c for c in (tot[0]['cells'] if tot else []) if c]
+        check('table_columns: суммы строки ИТОГО на месте',
+              '1 000,00' in cells and '2 000,00' in cells and '500,00' in cells,
+              str(cells)[:160])
+        check('table_columns: ориентация определена',
+              data['deg'] in (0, 90, 180, 270), str(data.get('deg')))
+        heads = ' '.join(c['header'] for c in data['columns'])
+        check('table_columns: названия колонок взяты из шапки',
+              'Альфа' in heads and 'Бета' in heads and 'Гамма' in heads
+              and 'ИТОГО' in heads, heads)
+
+        # та же таблица, перевёрнутая на 180°: ориентация и шапка определяются
+        # без подсказки (раньше переворот ловился только по зашитым словам)
+        flip_png = os.path.join(outdir, 'matrix180.png')
+        from PIL import Image as _Im
+        _Im.open(mt_png).rotate(180).save(flip_png)
+        flip = fitz.open()
+        page = flip.new_page(width=700, height=400)
+        page.insert_image(page.rect, filename=flip_png)
+        flip_pdf = os.path.join(outdir, 'matrix180.pdf')
+        flip.save(flip_pdf)
+        flip.close()
+        tf = subprocess.run([sys.executable, os.path.join(_HERE, 'table_columns.py'),
+                             flip_pdf, '--page', '1', '--json'],
+                            capture_output=True, text=True, timeout=120)
+        try:
+            fdata = json.loads(tf.stdout)
+        except Exception:                        # noqa: BLE001
+            fdata = {}
+        fheads = ' '.join(c['header'] for c in fdata.get('columns', []))
+        check('table_columns: перевёрнутая на 180° — deg=180 и шапка на месте',
+              fdata.get('deg') == 180
+              and 'Альфа' in fheads and 'ИТОГО' in fheads
+              and any(r['sum_ok'] for r in fdata.get('rows', [])),
+              f"deg={fdata.get('deg')} heads={fheads!r} stderr={tf.stderr[:80]}")
 
     if args.keep:
         print(f'\nfixtures: {outdir}')

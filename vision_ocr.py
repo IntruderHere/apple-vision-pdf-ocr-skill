@@ -713,11 +713,17 @@ def ocr_pdf_pages(path, dpi=150, workers=None, progress=None,
         workers = max(1, min(workers, 32))
 
         def _job(page_index):
-            try:
-                img = pdf_page_cgimage(path, page_index, dpi)
-                return page_index, 'blocks', ocr_upright(img)
-            except Exception as e:
-                return page_index, 'error', f'[OCR ERROR p{page_index + 1}: {e}]'
+            # Every worker thread needs its own autorelease pool for the page
+            # it renders and OCRs: the outer pool lives on the calling thread,
+            # so autoreleased Quartz/Vision objects made here would accumulate
+            # until the whole batch ends (the same leak that ends in SIGSEGV
+            # and empty pages on long runs).
+            with _pool_scope():
+                try:
+                    img = pdf_page_cgimage(path, page_index, dpi)
+                    return page_index, 'blocks', ocr_upright(img)
+                except Exception as e:
+                    return page_index, 'error', f'[OCR ERROR p{page_index + 1}: {e}]'
 
         if workers > 1 and len(job_pages) > 1:
             # Vision initialises its recogniser lazily. The first concurrent

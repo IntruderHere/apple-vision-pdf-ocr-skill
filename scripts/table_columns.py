@@ -1,0 +1,242 @@
+#!/usr/bin/env python3
+"""Разбор матричной таблицы на скане: столбцы, шапка, строка ИТОГО.
+
+Печатает для страницы: устойчивую ориентацию, столбцы с привязанными
+названиями из шапки и строки, где сумма средних клеток равна крайним
+(это строка ИТОГО/Всего).
+
+Числа назначаются столбцам по x-координате, а не по порядку чтения Vision:
+на повёрнутой странице порядок чтения даёт обратный порядок столбцов, причём
+суммы при этом сходятся. Скан часто завален на 1–2° — тогда одна и та же
+колонка «уезжает» по x на 0.02–0.03 от строки к строке, поэтому перед
+кластеризацией x исправляется сдвигом (shear), подобранным по минимуму
+разброса столбцов.
+
+    python3 table_columns.py report.pdf --page 3
+    python3 table_columns.py report.pdf --page 3 --deg 90 --json
+"""
+import argparse
+import collections
+import json
+import os
+import re
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import vision_ocr  # noqa: E402
+
+AMOUNT_RE = re.compile(r'^-?\d+(\.\d{1,2})?$')
+_CACHE_LIMIT = 16
+_cache = collections.OrderedDict()
+
+
+def is_amount(t):
+    s = t.strip().replace('\u00a0', ' ').replace(' ', '').replace(',', '.')
+    return bool(AMOUNT_RE.fullmatch(s))
+
+
+def val(t):
+    s = t.strip().replace('\u00a0', ' ').replace(' ', '').replace(',', '.')
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+def blocks(pdf, pno, deg, dpi=250):
+    key = (pdf, pno, deg, dpi)
+    if key not in _cache:
+        img = vision_ocr.pdf_page_cgimage(pdf, pno, dpi)
+        if deg:
+            img = vision_ocr.rotated_cgimage(img, deg)
+        _cache[key] = vision_ocr.vision_blocks(img)
+        while len(_cache) > _CACHE_LIMIT:
+            _cache.popitem(last=False)
+    else:
+        _cache.move_to_end(key)
+    return _cache[key]
+
+
+def upright_deg(pdf, pno, dpi=250):
+    """Ориентация, в которой длинные блоки широкие и заголовок у верхней кромки."""
+    best = None
+    for deg in (0, 90, 180, 270):
+        bl = blocks(pdf, pno, deg, dpi)
+        longs = [b for b in bl if len(b['text']) > 15 and not is_amount(b['text'])]
+        if not longs:
+            continue
+        ratio = sum((b['w'] / b['h'] if b['h'] else 0) for b in longs) / len(longs)
+        if ratio < 3:                      # текст «на боку» — не наш вариант
+            continue
+        titles = [b for b in bl if 'Таблица' in b['text'] or 'Продолжение' in b['text']]
+        ytop = max((b['y'] + b['h'] / 2) for b in titles) if titles else 0.5
+        score = ratio + 5 * ytop
+        if best is None or score > best[1]:
+            best = (deg, score)
+    return best[0] if best else 0
+
+
+def mirrored(bl):
+    """Страница перевёрнута на 180°: подписи строк уехали правее чисел.
+
+    Признак общий для любых форм, без привязки к конкретным словам: на
+    нормальной странице горизонтальные подписи строк (названия статей) стоят
+    левее числовых столбцов, на перевёрнутой — правее их медианы. Подписи берём
+    только из полосы самих строк (не шапку: названия колонок и так над числами)
+    и только горизонтальные — вертикальные названия строк в этих формах и в
+    нормальной ориентации стоят справа, переворот они не выдают.
+    """
+    amts = [b for b in bl if is_amount(b['text'])]
+    if not amts:
+        return False
+    xs = sorted(b['x'] + b['w'] / 2 for b in amts)
+    mid = xs[len(xs) // 2]
+    ys = [b['y'] + b['h'] / 2 for b in amts]
+    ylo, yhi = min(ys) - 0.03, max(ys) + 0.03
+    labels = sorted(b['x'] + b['w'] / 2 for b in bl
+                    if not is_amount(b['text']) and 2 < len(b['text']) <= 60
+                    and b['w'] > 1.5 * b['h']
+                    and ylo <= b['y'] + b['h'] / 2 <= yhi)
+    if labels and labels[len(labels) // 2] > mid + 0.02:
+        return True
+    return False
+
+
+def cluster(values, tol):
+    out = []
+    for v in sorted(values):
+        if out and v - out[-1][-1] <= tol:
+            out[-1].append(v)
+        else:
+            out.append([v])
+    return [sum(c) / len(c) for c in out]
+
+
+def estimate_shear(pts, tol=0.010, span=0.10, step=0.002):
+    """Наклон скана: x' = x + k*(y - 0.5). k подбирается по минимуму числа столбцов.
+
+    pts — [(x, y)]. Возвращает k (0.0, если наклона нет).
+    """
+    if len(pts) < 8:
+        return 0.0
+    best = None  # (k, (n_cols, spread))
+    k = -span
+    while k <= span + 1e-9:
+        xs = [x + k * (y - 0.5) for x, y in pts]
+        cols = cluster(xs, tol)
+        spread = sum((v - min(cols, key=lambda c: abs(c - v))) ** 2 for v in xs)
+        score = (len(cols), round(spread, 6))
+        if best is None or score < best[1]:
+            best = (k, score)
+        k += step
+    return round(best[0], 4)
+
+
+def analyse(pdf, pno, deg=None, xtol=0.010, ytol=0.008, dpi=250):
+    deg = upright_deg(pdf, pno, dpi) if deg is None else deg
+    bl = blocks(pdf, pno, deg, dpi)
+    if deg is not None and mirrored(bl):
+        # автоповорот ошибся на 180°: текст читается, но столбцы идут справа налево
+        deg = (deg + 180) % 360
+        bl = blocks(pdf, pno, deg, dpi)
+    amts = [b for b in bl if is_amount(b['text'])]
+    if not amts:
+        return {'page': pno + 1, 'deg': deg, 'columns': [], 'rows': [],
+                'error': 'чисел не найдено'}
+    pts = [(a['x'] + a['w'] / 2, a['y'] + a['h'] / 2) for a in amts]
+    k = estimate_shear(pts, tol=xtol)
+    xs = [x + k * (y - 0.5) for x, y in pts]
+    centers = cluster(xs, xtol)
+
+    def col_of(x):
+        return min(range(len(centers)), key=lambda i: abs(centers[i] - x))
+
+    rows = {}
+    for a in amts:
+        rows.setdefault(round((a['y'] + a['h'] / 2) / ytol), []).append(a)
+    keys = sorted(rows, reverse=True)
+
+    # полоса таблицы в координатах y: pts — это (x, y), поэтому берём r[1],
+    # а не r[0] (раньше в полосу попадал размах x, и фильтр был пустышкой).
+    # Шапка лежит НАД числами (y больше), и часто не вплотную к первой строке,
+    # поэтому вверх полоса шире (+0.18): две строки шапки и отступ от чисел.
+    yvals = [y for _, y in pts]
+    ymin, ymax = min(yvals), max(yvals)
+    skip = ('Таблица', 'Продолжение', 'Сведения', 'Направление', 'Средства,',
+            'из них', 'Приводятся', 'Учитываются')
+    hdr = [(b['x'] + b['w'] / 2 + k * (b['y'] + b['h'] / 2 - 0.5),
+            b['y'] + b['h'] / 2, b['text'].strip()) for b in bl
+           if not is_amount(b['text']) and 2 < len(b['text']) <= 60
+           and ymin - 0.03 <= b['y'] + b['h'] / 2 <= ymax + 0.18
+           and not any(b['text'].startswith(w) for w in skip)]
+    columns = []
+    for i, c in enumerate(centers):
+        near = sorted([h for h in hdr if abs(h[0] - c) < 0.05], key=lambda h: -h[1])
+        columns.append({'i': i, 'x': round(c, 3),
+                        'header': ' '.join(h[2] for h in near[:3])[:90]})
+
+    out_rows = []
+    for key in keys:
+        items = sorted(rows[key], key=lambda a: a['x'])
+        cells = [''] * len(centers)
+        for a in items:
+            xc = a['x'] + a['w'] / 2 + k * (a['y'] + a['h'] / 2 - 0.5)
+            cells[col_of(xc)] = a['text']
+        vals = [val(c) for c in cells if c]
+        y = sum(a['y'] + a['h'] / 2 for a in items) / len(items)
+        total_like = False
+        if len(vals) >= 3 and vals[0]:
+            if vals[0] == vals[-1]:          # форма с колонкой «ИТОГО» справа
+                total_like = abs(sum(v for v in vals[1:-1] if v) - vals[0]) < 1
+            else:                            # форма без «ИТОГО»: Всего = Σ партнёров
+                total_like = abs(sum(v for v in vals[1:] if v) - vals[0]) < 1
+        out_rows.append({'y': round(y, 3), 'cells': cells, 'sum_ok': total_like})
+    return {'page': pno + 1, 'deg': deg, 'shear': k,
+            'columns': columns, 'rows': out_rows}
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('pdf')
+    ap.add_argument('--page', type=int, required=True, help='номер страницы с 1')
+    ap.add_argument('--deg', type=int, choices=[0, 90, 180, 270], default=None,
+                    help='поворот рендера; по умолчанию определяется автоматически')
+    ap.add_argument('--dpi', type=int, default=250)
+    ap.add_argument('--json', action='store_true')
+    ap.add_argument('--try-all', action='store_true',
+                    help='перебрать 0/90/180/270 и показать строку ИТОГО в каждом')
+    a = ap.parse_args()
+
+    if a.try_all:
+        for deg in (0, 90, 180, 270):
+            r = analyse(a.pdf, a.page - 1, deg, dpi=a.dpi)
+            amts = [b for b in blocks(a.pdf, a.page - 1, deg, a.dpi) if is_amount(b['text'])]
+            clean = sum(1 for b in amts if ',' in b['text'] or '.' in b['text'])
+            tot = [row for row in r['rows'] if row['sum_ok']]
+            print(f"deg {deg:3d}: чисел {len(amts):3d}, с копейками {clean:3d}, "
+                  f"строк-ИТОГО {len(tot)}")
+            for row in tot[:2]:
+                print('      ' + ' | '.join(c or '—' for c in row['cells']))
+        return
+
+    res = analyse(a.pdf, a.page - 1, a.deg, dpi=a.dpi)
+    if a.json:
+        print(json.dumps(res, ensure_ascii=False, indent=1))
+        return
+    if res.get('error'):
+        print(f"стр. {res['page']}: {res['error']}")
+        return
+    print(f"стр. {res['page']} (поворот {res['deg']}°, наклон {res.get('shear')}), "
+          f"столбцов: {len(res['columns'])}")
+    for c in res['columns']:
+        print(f"  c{c['i']} x={c['x']:.3f} :: {c['header']}")
+    print('  --- строки (ИТОГО? = крайние равны сумме средних) ---')
+    for r in res['rows']:
+        mark = 'ИТОГО?' if r['sum_ok'] else '      '
+        cells = ' | '.join(c or '—' for c in r['cells'])
+        print(f"  y={r['y']:.2f} {mark} {cells}")
+
+
+if __name__ == '__main__':
+    main()

@@ -5,10 +5,10 @@
 строку одной линией: блоки, чей y-центр попадает в полосу вокруг метки,
 отсортированные по x (слева направо).
 
-Использование (`--page` — 0-based, как и везде в этом скилле):
-    python3 vision_table_row.py scan.pdf --page 0 --label "Всего к оплате"
-    python3 vision_table_row.py scan.pdf --page 1 --label "Итого" --dpi 300
-    python3 vision_table_row.py scan.pdf --page 0 --label "Итого" --json
+Использование (`--page` — 1-based, как и `--pages` в CLI и `table_columns.py`):
+    python3 vision_table_row.py scan.pdf --page 1 --label "Всего к оплате"
+    python3 vision_table_row.py scan.pdf --page 2 --label "Итого" --dpi 300
+    python3 vision_table_row.py scan.pdf --page 1 --label "Итого" --json
 
 Полоса по умолчанию — 0.6 высоты самой метки: соседняя строка попадает в неё
 только в очень плотных таблицах; тогда задайте `--band` руками и разбирайте
@@ -59,8 +59,8 @@ def main():
     ap = argparse.ArgumentParser(
         description='Print one table row (by label) left-to-right.')
     ap.add_argument('path')
-    ap.add_argument('--page', type=int, default=0,
-                    help='0-based page index (default 0)')
+    ap.add_argument('--page', type=int, default=1,
+                    help='1-based page number (default 1)')
     ap.add_argument('--label', required=True,
                     help='label text identifying the row (substring, case-insensitive)')
     ap.add_argument('--dpi', type=int, default=200)
@@ -70,8 +70,10 @@ def main():
                     help='emit cells as JSON objects instead of one line')
     a = ap.parse_args()
 
+    if a.page < 1:
+        sys.exit(f'--page is 1-based: page 1 is the first page, got {a.page}')
     try:
-        blocks = ocr_bboxes(render_page(a.path, a.page, a.dpi))
+        blocks = ocr_bboxes(render_page(a.path, a.page - 1, a.dpi))
     except Exception as e:  # noqa: BLE001 — CLI must not dump a traceback
         sys.exit(f'cannot read page {a.page} of {a.path}: {e}')
     needle = vision_ocr._normalize(a.label)

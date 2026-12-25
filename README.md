@@ -31,12 +31,16 @@ joined by a tab.
   then re-reads only that strip from an 800-dpi region render; `row=True` takes the whole visual line.
   Matching ignores case, ё/е and lost spaces inside numbers.
 - **Table rows** — `scripts/vision_table_row.py` prints the cells of one table row left to right; `--json`
-  for machine use.
+  for machine use. `--page` is 1-based across all CLIs.
+- **Matrix tables** — `scripts/table_columns.py` assigns numbers to columns by x-coordinate (not by reading
+  order), estimates scan skew, binds column headers from the header band and finds the ИТОГО/Всего row by sum
+  convergence; `--try-all` tries 0/90/180/270°, a 180° flip is detected from block geometry.
 - **CLI** — `--pages 1-5,9`, `--force-ocr`, `--json` (per-page text, or blocks with bboxes and confidence),
   `--raw`, `--workers`, `--dpi`. One bad file no longer aborts a batch, and files are dispatched by content,
   not by extension.
 - **Self-test** — `scripts/selftest.py` generates its own fixtures (text PDF, scan, invisible-stamp scan,
-  dense 9 pt table, sideways page, 12-page scan) and asserts 34 checks; no real documents needed.
+  dense 9 pt table, sideways page, matrix table and its 180° flip, 12-page scan) and runs the full check
+  suite; no real documents needed.
 
 ### Requirements
 
@@ -93,12 +97,20 @@ Output: text to stdout in reading order — tab-separated cells, `--- page N ---
 `[OCR ERROR ...]` for pages Vision could not read. `--json` returns either `{"page": N, "text": ...}` or
 `{"page": N, "blocks": [...]}`, and `{"page": N, "error": ...}` when a page failed.
 
-Read one table row left to right (`--page` is 0-based, as everywhere in this skill):
+Read one table row left to right (`--page` is 1-based, as in every CLI of this skill):
 
 ```bash
-python3 scripts/vision_table_row.py invoice.pdf --page 0 --label "Всего к оплате"
+python3 scripts/vision_table_row.py invoice.pdf --page 1 --label "Всего к оплате"
 # → Всего к оплате | 6 200,00 | 1 033,33 | 7 233,33
-python3 scripts/vision_table_row.py invoice.pdf --page 0 --label "Всего к оплате" --json
+python3 scripts/vision_table_row.py invoice.pdf --page 1 --label "Всего к оплате" --json
+```
+
+Parse a matrix table (rows × counterparty columns) on a scanned page:
+
+```bash
+python3 scripts/table_columns.py report.pdf --page 3          # auto orientation
+python3 scripts/table_columns.py report.pdf --page 3 --try-all
+python3 scripts/table_columns.py report.pdf --page 3 --json
 ```
 
 Re-read a garbled line at high resolution:
@@ -112,7 +124,7 @@ for matched, lines in vision_ocr.crop_ocr("act.pdf", 0, "Итого", row=True, 
 ### Self-test
 
 ```bash
-python3 scripts/selftest.py         # 34 checks, ~10–15 s
+python3 scripts/selftest.py         # full suite, ~10–15 s
 python3 scripts/selftest.py --keep  # keep the generated fixtures and print their path
 ```
 
@@ -123,13 +135,17 @@ python3 scripts/selftest.py --keep  # keep the generated fixtures and print thei
 | `SKILL.md` | The skill itself: strategy, pyobjc pitfalls, reading order, form-header playbook, verification |
 | `vision_ocr.py` | CLI + library (`ocr_pdf`, `ocr_pdf_pages`, `vision_blocks`, `reading_order`, `crop_ocr`, `pdf_page_cgimage`, `pdf_region_cgimage`) |
 | `scripts/vision_table_row.py` | One table row by label: `render_page`, `ocr_bboxes`, `--json` |
+| `scripts/table_columns.py` | Matrix table: columns by x-coordinate, skew correction, header binding, ИТОГО row by sums |
 | `scripts/make_test_scan.py` | Writes the three base fixtures (text PDF, PNG, scan PDF) |
 | `scripts/selftest.py` | Full self-test on generated fixtures |
 | `references/upd.md` | Universal transfer document (УПД): key fields, totals line, how to verify sums |
+| `references/scan-table-columns.md` | Scanned matrix tables: rotations, skew, header binding, multi-page continuations |
+| `references/large-diagram-ocr.md` | Huge raster diagrams (family trees, org charts): per-shape OCR at 3×, links from 1 px lines |
 
 ### Known limits
 
-- A scan rotated by 180° is read correctly, but line order comes out reversed — rotate it upright beforehand.
+- A scan rotated by 180° is read correctly, but line order comes out reversed — rotate it upright beforehand
+  (for matrix tables `table_columns.py` detects the flip and rotates the render itself).
 - On dense tables Vision occasionally drops a single small cell; verify totals arithmetically.
 - A dense A4 page costs ~0.5 s (Vision dominates, the render is ~0.15 s), so four threads buy only a few
   percent; ~2.5 pages/s is a realistic figure.
@@ -163,13 +179,17 @@ python3 scripts/selftest.py --keep  # keep the generated fixtures and print thei
   нашлась), затем перечитывает только её полосу из региона-рендера 800 dpi; `row=True` берёт всю визуальную
   строку. Сравнение нечувствительно к регистру, ё/е и потерянным пробелам внутри чисел.
 - **Строки таблиц** — `scripts/vision_table_row.py` печатает клетки одной строки слева→направо; `--json`
-  для машинной обработки.
+  для машинной обработки. `--page` во всех CLI — с 1.
+- **Матричные таблицы** — `scripts/table_columns.py` назначает числа столбцам по x-координате (а не по
+  порядку чтения), оценивает наклон скана, привязывает названия колонок из шапки и находит строку
+  ИТОГО/Всего по сходимости сумм; `--try-all` перебирает 0/90/180/270°, переворот на 180° определяется по
+  геометрии блоков.
 - **CLI** — `--pages 1-5,9`, `--force-ocr`, `--json` (текст по страницам либо блоки с bbox и confidence),
   `--raw`, `--workers`, `--dpi`. Битый файл больше не обрывает пакет, а тип файла определяется по
   содержимому, а не по расширению.
 - **Самопроверка** — `scripts/selftest.py` сам строит образцы (текстовый PDF, скан, скан с невидимой
-  печатью, плотная таблица 9 pt, «боковая» страница, 12-страничный скан) и проверяет 34 утверждения;
-  реальные документы не нужны.
+  печатью, плотная таблица 9 pt, «боковая» страница, матричная таблица и она же перевёрнутая на 180°,
+  12-страничный скан) и прогоняет весь набор проверок; реальные документы не нужны.
 
 ### Требования
 
@@ -226,12 +246,20 @@ hits = vision_ocr.crop_ocr("scan.pdf", 0, "Итого", row=True)   # переч
 страниц, которые Vision не прочитал. `--json` отдаёт либо `{"page": N, "text": ...}`, либо
 `{"page": N, "blocks": [...]}`, а при сбое страницы — `{"page": N, "error": ...}`.
 
-Чтение одной строки таблицы слева→направо (`--page` 0-based, как и везде в скилле):
+Чтение одной строки таблицы слева→направо (`--page` 1-based, как во всех CLI скилла):
 
 ```bash
-python3 scripts/vision_table_row.py счёт.pdf --page 0 --label "Всего к оплате"
+python3 scripts/vision_table_row.py счёт.pdf --page 1 --label "Всего к оплате"
 # → Всего к оплате | 6 200,00 | 1 033,33 | 7 233,33
-python3 scripts/vision_table_row.py счёт.pdf --page 0 --label "Всего к оплате" --json
+python3 scripts/vision_table_row.py счёт.pdf --page 1 --label "Всего к оплате" --json
+```
+
+Разбор матричной таблицы (строки × столбцы контрагентов) на странице-скане:
+
+```bash
+python3 scripts/table_columns.py report.pdf --page 3          # авто-ориентация
+python3 scripts/table_columns.py report.pdf --page 3 --try-all
+python3 scripts/table_columns.py report.pdf --page 3 --json
 ```
 
 Перечитать неразборчивую строку в высоком разрешении:
@@ -245,7 +273,7 @@ for matched, lines in vision_ocr.crop_ocr("акт.pdf", 0, "Итого", row=Tru
 ### Самопроверка
 
 ```bash
-python3 scripts/selftest.py         # 34 проверки, ~10–15 с
+python3 scripts/selftest.py         # весь набор проверок, ~10–15 с
 python3 scripts/selftest.py --keep  # оставить сгенерированные образцы и напечатать путь
 ```
 
@@ -256,13 +284,17 @@ python3 scripts/selftest.py --keep  # оставить сгенерирован�
 | `SKILL.md` | Сам скилл: стратегия, подводные камни pyobjc, порядок чтения, шапка бланков, верификация |
 | `vision_ocr.py` | CLI + библиотека (`ocr_pdf`, `ocr_pdf_pages`, `vision_blocks`, `reading_order`, `crop_ocr`, `pdf_page_cgimage`, `pdf_region_cgimage`) |
 | `scripts/vision_table_row.py` | Одна строка таблицы по метке: `render_page`, `ocr_bboxes`, `--json` |
+| `scripts/table_columns.py` | Матричная таблица: столбцы по x-координате, поправка наклона, привязка шапки, строка ИТОГО по суммам |
 | `scripts/make_test_scan.py` | Пишет три базовых образца (текстовый PDF, PNG, PDF-скан) |
 | `scripts/selftest.py` | Полная самопроверка на сгенерированных образцах |
 | `references/upd.md` | УПД: ключевые поля, строка итогов, как проверять суммы |
+| `references/scan-table-columns.md` | Матричные таблицы на сканах: повороты, наклон, шапка, продолжения на других страницах |
+| `references/large-diagram-ocr.md` | Огромные растровые схемы (родословные, оргструктуры): OCR по элементу при 3×, связи по линиям 1 px |
 
 ### Известные ограничения
 
-- Скан, перевёрнутый на 180°, читается верно, но порядок строк выходит обратным — разверните файл заранее.
+- Скан, перевёрнутый на 180°, читается верно, но порядок строк выходит обратным — разверните файл заранее
+  (для матричных таблиц `table_columns.py` сам определяет переворот и разворачивает рендер).
 - На плотных таблицах Vision иногда теряет одиночную мелкую клетку; итоги проверяйте арифметикой.
 - Плотная страница A4 стоит ~0.5 с (доминирует вызов Vision, рендер ~0.15 с), поэтому четыре потока дают
   лишь единицы процентов; реалистичная цифра — ~2.5 страницы/с.
