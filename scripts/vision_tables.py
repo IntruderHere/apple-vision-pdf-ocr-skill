@@ -252,9 +252,14 @@ def main():
     if a.page is not None:
         selected = [a.page]
     else:
-        selected = sorted(vision_ocr._parse_pages(a.pages, total))
+        try:
+            selected = sorted(vision_ocr._parse_pages(a.pages, total))
+        except ValueError as exc:
+            sys.exit(f'bad --pages: {exc}')
         if not selected:
             sys.exit(f'--pages selects no pages (document has {total})')
+    if any(p < 1 or p > total for p in selected):
+        sys.exit(f'page {selected[0]} does not exist: the document has {total} page(s)')
     results = []
     all_tables = []
     all_text = []
@@ -312,6 +317,8 @@ def main():
         with open(a.save_json, 'w', encoding='utf-8') as fh:
             json.dump(out, fh, ensure_ascii=False, indent=1)
     print(f'# {time.time() - started:.1f} с', file=sys.stderr)
+    if arithmetic is not None and not arithmetic['ok']:
+        sys.exit(1)
 
 
 if __name__ == '__main__':

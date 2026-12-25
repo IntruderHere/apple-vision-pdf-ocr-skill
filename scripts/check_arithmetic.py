@@ -36,8 +36,24 @@ def _norm(s):
     return ' '.join(str(s or '').replace('\u00a0', ' ').split())
 
 
+def _line_numbers(line, exclude_span=None):
+    out = []
+    for m in re.finditer(r'[-+]?\(?\d[\d \u00a0]*(?:[.,]\d{1,2})?\)?', line):
+        if exclude_span is not None and not (m.end() <= exclude_span[0] or m.start() >= exclude_span[1]):
+            continue
+        v = parse_amount(m.group(0))
+        if v is not None:
+            out.append(v)
+    return out
+
+
 def check_table(table):
-    """Sum numeric columns above Итого/Всего rows in one table dict."""
+    """Sum numeric columns above Итого/Всего rows in one table dict.
+
+    Subtotal/Итого rows among detail rows are skipped so a grand total is not
+    counted twice; a table with intermediate subtotals still validates its
+    detail rows against the final total.
+    """
     rows = table.get('rows') or []
     grid = []
     for row in rows:
@@ -58,6 +74,11 @@ def check_table(table):
             nums = []
             for rj in range(ri):
                 prev = grid[rj]
+                if not prev:
+                    continue
+                prev_joined = ' '.join(prev).strip().lower()
+                if re.match(r'^(итого|всего|total)\b', prev_joined):
+                    continue
                 if ci >= len(prev):
                     continue
                 v = parse_amount(prev[ci])
@@ -97,25 +118,20 @@ def check_text(text):
     mismatches = []
     checks = 0
     base = vat = total_with_vat = None
-    base_ri = None
     for i, line in enumerate(lines):
         low = line.lower()
-        is_vat = 'ндс' in low and bool(_VAT_RE.search(line))
         is_with_vat = 'с учетом ндс' in low or 'с учётом ндс' in low
         if is_with_vat:
-            nums = [parse_amount(tok) for tok in re.findall(r'[-+]?\(?\d[\d \u00a0]*(?:[.,]\d{1,2})?\)?', line)]
-            nums = [n for n in nums if n is not None]
+            nums = _line_numbers(line)
             if nums:
                 total_with_vat = nums[-1]
             continue
-        if is_vat and not is_with_vat:
-            m = _VAT_RE.search(line)
-            rate = float(m.group(1).replace(',', '.')) if m else None
-            nums = [parse_amount(tok) for tok in re.findall(r'[-+]?\(?\d[\d \u00a0]*(?:[.,]\d{1,2})?\)?', line)]
-            # drop the rate token itself (e.g. 22) when no decimal
-            nums = [n for n in nums if n is not None and not (rate is not None and abs(n - rate) < 1e-9)]
+        m_vat = _VAT_RE.search(line)
+        if 'ндс' in low and m_vat:
+            rate = float(m_vat.group(1).replace(',', '.'))
+            nums = _line_numbers(line, exclude_span=m_vat.span(1))
             vat_val = nums[-1] if nums else None
-            if rate is not None and vat_val is not None and base is not None:
+            if vat_val is not None and base is not None:
                 checks += 1
                 exp = round(base * rate / 100.0, 2)
                 if abs(exp - round(vat_val, 2)) > 0.02:
@@ -125,15 +141,16 @@ def check_text(text):
                                        'found': round(vat_val, 2)})
                 vat = round(vat_val, 2)
             continue
-        if re.match(r'^(итого|всего)\b', low) and not any(w in low for w in ('ндс',)):
-            nums = [parse_amount(tok) for tok in re.findall(r'[-+]?\(?\d[\d \u00a0]*(?:[.,]\d{1,2})?\)?', line)]
-            nums = [n for n in nums if n is not None]
+        if re.match(r'^итого\b', low):
+            nums = _line_numbers(line)
             if nums:
                 base = nums[0]
-                base_ri = i
-                continue
-        if is_with_vat and vat is not None and base is not None and base_ri is not None and i > base_ri:
-            pass
+            continue
+        if re.match(r'^всего\b', low) and base is None:
+            nums = _line_numbers(line)
+            if nums:
+                base = nums[0]
+            continue
     if base is not None and vat is not None and total_with_vat is not None:
         checks += 1
         exp = round(base + vat, 2)
@@ -141,7 +158,6 @@ def check_text(text):
             mismatches.append({'kind': 'total_with_vat', 'base': base, 'vat': vat,
                                'expected': exp, 'found': round(total_with_vat, 2)})
     return {'ok': not mismatches, 'checks': checks, 'mismatches': mismatches}
-
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__,

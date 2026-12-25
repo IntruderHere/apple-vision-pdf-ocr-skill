@@ -242,11 +242,25 @@ def run_cli_checks(paths, outdir):
     if os.path.exists(srch):
         with fitz.open(srch) as _sd:
             sr_text = ' '.join(p.get_text('text') for p in _sd).replace('\u00a0', ' ')
+    hocr_xml = False
+    if os.path.exists(hocr):
+        try:
+            import xml.etree.ElementTree as _ET
+            _ET.parse(hocr)
+            hocr_xml = True
+        except Exception:                        # noqa: BLE001
+            hocr_xml = False
     check('searchable PDF: файл создан, текст извлекается, hOCR есть',
           sr_ok and 'Всего к оплате' in sr_text and os.path.exists(hocr)
-          and 'ocrx_word' in open(hocr, encoding='utf-8').read(),
-          f'rc={sr.returncode} pdf={os.path.exists(srch)} text={sr_text[:100]!r} '
+          and 'ocrx_word' in open(hocr, encoding='utf-8').read() and hocr_xml,
+          f'rc={sr.returncode} pdf={os.path.exists(srch)} xml={hocr_xml} text={sr_text[:100]!r} '
           f'err={(sr.stderr or "")[-120:]}')
+    same = subprocess.run([sys.executable, cli, paths['scan_pdf'],
+                           '--searchable-pdf', paths['scan_pdf'], '--timeout', '0'],
+                          capture_output=True, text=True, timeout=60)
+    check('searchable PDF: вывод не перезаписывает исходник',
+          same.returncode == 1 and 'must differ' in same.stderr,
+          (same.stderr or '')[-100:])
 
     # --- 8. CLI: батч не обрывается, ошибки видны, расширение не решает
     import shutil as _shutil
@@ -270,7 +284,7 @@ def run_cli_checks(paths, outdir):
     ver = subprocess.run([sys.executable, cli, '--version'],
                          capture_output=True, text=True, timeout=30)
     check('CLI: --version печатает версию', ver.returncode == 0
-          and '1.10.0' in ver.stdout and 'Traceback' not in ver.stderr,
+          and '1.10.1' in ver.stdout and 'Traceback' not in ver.stderr,
           (ver.stdout or ver.stderr).strip())
     tiny = subprocess.run([sys.executable, cli, paths['scan_pdf'],
                            '--timeout', '0.001', '--json'],
@@ -462,6 +476,13 @@ def run_cli_checks(paths, outdir):
               f"stderr={tv.stderr.strip()[-80:]}")
         check('vision_tables: поле text — строка (единый контракт движков)',
               isinstance(vdata.get('text'), str), type(vdata.get('text')).__name__)
+        vbad = subprocess.run([sys.executable, os.path.join(_HERE, 'vision_tables.py'),
+                               os.path.join(outdir, 'matrix.pdf'), '--page', '99', '--json'],
+                              capture_output=True, text=True, timeout=60)
+        check('vision_tables: --page вне диапазона — ошибка, не пустая таблица',
+              vbad.returncode != 0 and 'does not exist' in vbad.stderr
+              and 'Traceback' not in vbad.stderr,
+              (vbad.stderr or '')[-100:])
 
         # экспорт CSV/XLSX и арифметическая проверка
         import openpyxl
@@ -493,6 +514,19 @@ def run_cli_checks(paths, outdir):
         check('check_arithmetic: НДС/итог верно — ok', check_arithmetic.check_text(good_txt)['ok'])
         check('check_arithmetic: неверный НДС — расхождение',
               not check_arithmetic.check_text(bad_txt)['ok'])
+        vat20 = 'Итого 100,00\nСумма НДС 20% 20,00\nВсего с учетом НДС 120,00'
+        check('check_arithmetic: НДС 20% = 20,00 не путается с ставкой',
+              check_arithmetic.check_text(vat20)['ok']
+              and check_arithmetic.check_text(vat20)['checks'] == 2,
+              str(check_arithmetic.check_text(vat20)))
+        nested_tab = [{'rows': [[{'text': 'A'}, {'text': '10,00'}],
+                                [{'text': 'B'}, {'text': '20,00'}],
+                                [{'text': 'Итого'}, {'text': '30,00'}],
+                                [{'text': 'C'}, {'text': '5,00'}],
+                                [{'text': 'ИТОГО'}, {'text': '35,00'}]]}]
+        check('check_arithmetic: промежуточное Итого не удваивает сумму',
+              check_arithmetic.check_tables(nested_tab)['ok'],
+              str(check_arithmetic.check_tables(nested_tab)))
         bad_tab = [{'rows': [[{'text': 'A'}, {'text': '10,00'}],
                              [{'text': 'B'}, {'text': '20,00'}],
                              [{'text': 'ИТОГО'}, {'text': '35,00'}]]}]

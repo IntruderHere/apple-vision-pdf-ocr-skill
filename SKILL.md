@@ -2,7 +2,7 @@
 name: av-ocr
 display-name: AV OCR
 description: OCR сканов PDF и картинок через Apple Vision (macOS).
-version: "1.10.0"
+version: "1.10.1"
 author: ivan
 license: MIT
 platforms: [macos]
@@ -537,6 +537,8 @@ python3 /path/to/this/skill/scripts/selftest.py --keep # оставить обр
 воркер и выходит с кодом 124). Не отключайте эту обёртку в CI; в CI также идут
 `py_compile` и `ruff check`.
 
+Для перечисленных функций в `run_cli_checks()`/`main()` обязательны проверки: searchable PDF реально отдаёт текст при `fitz.get_text()` и создаёт hOCR; зашифрованный PDF даёт ошибки без/неверного пароля и читается с верным; JSON валиден по схеме и содержит `schema_version`; XLSX/CSV создаются и читаются openpyxl; `check_arithmetic` ловит неверный НДС и неверную сумму строк; `--page-timeout 0.001` возвращает error-страницу; `eval_tables` считает row/cell F1 на заведомо частичном совпадении. При изменении поведения по умолчанию (например, decimal-commas) проверяйте отдельно обычный вывод и `--raw`: тест обязан фиксировать оба режима.
+
 CLI-проверки (`vision_ocr.py --json`, `vision_table_row.py`, `table_columns.py`,
 `vision_tables.py`) в `selftest.py` вынесены в `run_cli_checks()` и запускаются
 отдельной фазой `--phase cli` **до** первого вызова Vision в родителе: если
@@ -551,12 +553,12 @@ CLI-вызовы после in-process OCR.
 
 ## Структурированный вывод, зашифрованные PDF, watchdog страниц
 
-- **Searchable PDF**: `vision_ocr.py scan.pdf --searchable-pdf out.pdf [--hocr out.hocr]` — невидимый текст Vision (render mode 3, Arial/Helvetica) по bbox блоков; страницы с настоящим текстовым слоем не дублируются. Для поиска/архива PDF.
-- **JSON-контракт**: `--json` содержит `schema_version: "1.0"`; схема — `schemas/ocr-output.schema.json`, описание — `references/json-schema.md`.
-- **Таблицы в файлы**: `scripts/vision_tables.py report.pdf --page 3 --xlsx t.xlsx --csv t.csv` (или `--pages 1-3`); лист на таблицу, объединённые ячейки `rowRange/columnRange` переносятся в XLSX.
-- **Арифметика**: `vision_tables.py ... --check-arithmetic` или `scripts/check_arithmetic.py --text ocr.txt --json` — сверяет суммы строк с Итого/Всего и связку база/НДС/итог; `scripts/eval_tables.py --extracted-json ... --truth ...` — row/cell F1.
-- **Зашифрованные PDF**: `--password` или env `VISION_OCR_PASSWORD` (не попадает в argv дочернего процесса); без пароля/неверный пароль — понятная ошибка, `rc=1`.
-- **Страничный watchdog**: `--page-timeout SEC` — каждая страница PDF в отдельном дочернем процессе; зависшая страница даёт `{"page": N, "error": "... timed out ..."}`, остальные обрабатываются. `--timeout SEC` остаётся файловым watchdog (по умолчанию 180 с).
+- **Searchable PDF**: `vision_ocr.py scan.pdf --searchable-pdf out.pdf [--hocr out.hocr]` — невидимый текст Vision (render mode 3, Arial/Helvetica) по bbox блоков; страницы с настоящим текстовым слоем не дублируются. Для поиска/архива PDF. Встроенный Helvetica в PyMuPDF без кириллицы, поэтому шрифт берите системный (`/System/Library/Fonts/Supplemental/Arial.ttf`); `insert_textbox` возвращает `<0`, если строка не вместилась, — обязателен fallback `insert_text` по нижней кромке блока. После вставки проверяйте, что `page.get_text()` извлекает слова (иначе PDF визуально тот же, но не searchable).
+- **JSON-контракт**: `--json` содержит `schema_version: "1.0"`; схема — `schemas/ocr-output.schema.json`, описание — `references/json-schema.md`. Меняете поля JSON — обновляйте обе и валидируйте вывод в selftest через `jsonschema`; новые поля добавляйте, существующие не переименовывайте/не удаляйте.
+- **Таблицы в файлы**: `scripts/vision_tables.py report.pdf --page 3 --xlsx t.xlsx --csv t.csv` (или `--pages 1-3`); лист на таблицу, объединённые ячейки `rowRange/columnRange` переносятся в XLSX. Для XLSX нужен `openpyxl` (есть в requirements); при нескольких таблицах CSV получает колонки `page,table,row`.
+- **Арифметика**: `vision_tables.py ... --check-arithmetic` или `scripts/check_arithmetic.py --text ocr.txt --json` — сверяет суммы строк с Итого/Всего и связку база/НДС/итог; `scripts/eval_tables.py --extracted-json ... --truth ...` — row/cell precision/recall/F1. Проверяйте и положительный, и отрицательный случай (неверный НДС, сумма строк ≠ Итого): тест только на «ok» пропускает сломанный парсер.
+- **Зашифрованные PDF**: `--password` или env `VISION_OCR_PASSWORD` (не попадает в argv дочернего процесса); без пароля/неверный пароль — понятная ошибка, `rc=1`. Шифрованный файл расшифровывается во временную копию через PyMuPDF (`authenticate` + `save(encryption=PDF_ENCRYPT_NONE)`), потому что Quartz/`page_blocks` не открывают защищённый PDF; исходник не перезаписывается.
+- **Страничный watchdog**: `--page-timeout SEC` — каждая страница PDF в отдельном дочернем процессе; зависшая страница даёт `{"page": N, "error": "... timed out ..."}`, остальные обрабатываются. `--timeout SEC` остаётся файловым watchdog (по умолчанию 180 с). Проверяйте страничный режим и на успехе, и на заведомо малом таймауте (`0.001`), иначе легко получить общий файловый таймаут вместо изоляции страницы.
 
 ## Быстрый старт
 

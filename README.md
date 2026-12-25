@@ -1,7 +1,7 @@
 # AV OCR — a skill for agents (macOS only)
 
 A skill that teaches an AI agent to extract text from scanned PDFs, images and video frames with Apple Vision,
-plus a standalone script (`vision_ocr.py`) you can call directly. Current version: **v1.10.0** (see `CHANGELOG.md`).
+plus a standalone script (`vision_ocr.py`) you can call directly. Current version: **v1.10.1** (see `CHANGELOG.md`).
 It works with any agent that can read `SKILL.md`
 and run shell commands; the only hard requirement is macOS.
 
@@ -217,7 +217,7 @@ python3 scripts/selftest.py --keep  # keep the generated fixtures and print thei
 | `scripts/eval_tables.py` | Row/cell precision/recall/F1 for extracted tables vs ground truth |
 | `schemas/ocr-output.schema.json` | JSON Schema for `vision_ocr.py --json` (`schema_version: "1.0"`); docs in `references/json-schema.md` |
 | `scripts/make_test_scan.py` | Writes the three base fixtures (text PDF, PNG, scan PDF) |
-| `scripts/selftest.py` | Full self-test on generated fixtures (97 checks, watchdog-wrapped) |
+| `scripts/selftest.py` | Full self-test on generated fixtures (101 checks, watchdog-wrapped) |
 | `requirements.txt`, `pyproject.toml` | Pinned runtime dependencies and ruff/mypy config |
 | `CHANGELOG.md`, `.github/workflows/ci.yml` | Version history and CI (py_compile + ruff + mypy + selftest) |
 | `references/upd.md` | Universal transfer document (УПД): key fields, totals line, how to verify sums |
@@ -239,7 +239,7 @@ python3 scripts/selftest.py --keep  # keep the generated fixtures and print thei
 
 ## Русский
 
-Текущая версия: **v1.10.0** (см. `CHANGELOG.md`).
+Текущая версия: **v1.10.1** (см. `CHANGELOG.md`).
 
 ### Что делает
 
@@ -447,7 +447,7 @@ python3 scripts/selftest.py --keep  # оставить сгенерирован�
 | `scripts/vision_tables.swift` | Swift-обёртка (компилируется в `~/.cache/av-ocr/vision_tables_bin` при первом вызове) |
 | `scripts/eval_accuracy.py` | Метрика качества: CER и точность чисел по dpi на образцах или реальных сканах (`--manifest`) |
 | `scripts/make_test_scan.py` | Пишет три базовых образца (текстовый PDF, PNG, PDF-скан) |
-| `scripts/selftest.py` | Полная самопроверка на сгенерированных образцах (97 проверок, с watchdog) |
+| `scripts/selftest.py` | Полная самопроверка на сгенерированных образцах (101 проверок, с watchdog) |
 | `scripts/check_arithmetic.py` | Проверка сумм строк и связки база/НДС/итог; JSON расхождений |
 | `scripts/eval_tables.py` | Precision/recall/F1 по строкам и ячейкам таблиц против эталона |
 | `schemas/ocr-output.schema.json` | JSON Schema для `vision_ocr.py --json` (`schema_version: "1.0"`); описание — `references/json-schema.md` |

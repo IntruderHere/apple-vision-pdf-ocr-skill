@@ -28,6 +28,7 @@ Usage:
 import argparse
 import collections
 import functools
+import html
 import json
 import os
 import platform
@@ -39,7 +40,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 
-__version__ = '1.10.0'
+__version__ = '1.10.1'
 
 import fitz
 
@@ -1020,6 +1021,8 @@ def make_searchable_pdf(src_pdf, out_pdf, dpi=DEFAULT_DPI, workers=None,
     """
     if not _looks_like_pdf(src_pdf):
         raise ValueError('--searchable-pdf supports PDF input only')
+    if os.path.abspath(src_pdf) == os.path.abspath(out_pdf):
+        raise ValueError('--searchable-pdf output must differ from the input file')
     font = _pick_pdf_font()
     if not font:
         raise RuntimeError('no Cyrillic-capable system font found for PDF overlay')
@@ -1040,6 +1043,10 @@ def make_searchable_pdf(src_pdf, out_pdf, dpi=DEFAULT_DPI, workers=None,
             for page_no, kind, payload in pages_data:
                 page = doc.load_page(page_no - 1)
                 rec = {'page': page_no, 'kind': kind, 'blocks': 0}
+                if hocr_path:
+                    hocr_parts.append(
+                        f'<div class="ocr_page" id="page_{page_no}" '
+                        f'title="bbox 0 0 {int(page.rect.width)} {int(page.rect.height)}">')
                 if kind == 'blocks':
                     W, H = page.rect.width, page.rect.height
                     for b in payload:
@@ -1055,26 +1062,24 @@ def make_searchable_pdf(src_pdf, out_pdf, dpi=DEFAULT_DPI, workers=None,
                         ybot = min(H, H - y0)
                         rect = fitz.Rect(max(0.0, x0), ytop, max(x0 + 1.0, x1), max(ytop + 1.0, ybot))
                         fs = max(4.0, min(24.0, max(1.0, rect.height) * 0.75))
+                        est_w = len(text) * fs * 0.55
+                        if est_w > rect.width and rect.width > 1.0:
+                            fs = max(2.5, fs * rect.width / est_w)
+                        # insert_text (not textbox) never clips lines: a textbox
+                        # may silently drop wrapped words, losing searchable text.
                         try:
-                            rc = page.insert_textbox(
-                                rect, text, fontsize=fs, fontname='ocrfont',
-                                fontfile=font, render_mode=3, overlay=True, align=0)
+                            page.insert_text((rect.x0, rect.y1), text, fontsize=fs,
+                                             fontname='ocrfont', fontfile=font,
+                                             render_mode=3, overlay=True)
                         except Exception:
-                            rc = -1
-                        if rc is not None and rc < 0:
-                            try:
-                                page.insert_text((rect.x0, rect.y1), text, fontsize=fs,
-                                                 fontname='ocrfont', fontfile=font,
-                                                 render_mode=3, overlay=True)
-                            except Exception:
-                                pass
+                            pass
                         rec['blocks'] += 1
                         summary['inserted_blocks'] += 1
                         if hocr_path:
                             hocr_parts.append(
                                 f'<span class="ocrx_word" title="bbox {int(rect.x0)} {int(rect.y0)} '
                                 f'{int(rect.x1)} {int(rect.y1)}; x_wconf {int(round(100*float(b.get("confidence", 0))))}">'
-                                f'{text}</span> ')
+                                f'{html.escape(text)}</span> ')
                 elif kind == 'text':
                     # already has a real text layer
                     pass
@@ -1082,7 +1087,7 @@ def make_searchable_pdf(src_pdf, out_pdf, dpi=DEFAULT_DPI, workers=None,
                     rec['error'] = str(payload)
                 summary['pages'].append(rec)
                 if hocr_path:
-                    hocr_parts.append('</p>')
+                    hocr_parts.append('</div>')
             out_dir = os.path.dirname(os.path.abspath(out_pdf))
             if out_dir:
                 os.makedirs(out_dir, exist_ok=True)
@@ -1661,6 +1666,8 @@ def main():
     if args.hocr and not args.searchable_pdf:
         ap.error('--hocr requires --searchable-pdf OUT.pdf')
     if args.searchable_pdf:
+        if args.page_timeout > 0:
+            ap.error('--page-timeout applies to text/--json mode, not --searchable-pdf')
         if len(args.files) != 1:
             ap.error('--searchable-pdf requires exactly one PDF input')
         try:

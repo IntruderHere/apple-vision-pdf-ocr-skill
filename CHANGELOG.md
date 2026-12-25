@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.10.1 — 2026-12-25
+
+- Audit fixes: VAT amount equal to the tax rate (20% / 20,00) is no longer
+  stripped as the rate token; subtotal rows are excluded from row-sum checks;
+  hOCR output is valid XHTML (page divs, XML-escaped text); searchable PDF
+  refuses to overwrite its input; vision_tables rejects out-of-range pages
+  and malformed --pages with a clean error; selftest 101 PASS.
+
 ## v1.10.0 — 2026-12-25
 
 - Structured output: `--searchable-pdf OUT.pdf` (invisible Vision text overlay, hOCR via `--hocr`);
