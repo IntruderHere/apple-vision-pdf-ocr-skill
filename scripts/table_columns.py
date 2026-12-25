@@ -7,10 +7,10 @@
 
 Числа назначаются столбцам по x-координате, а не по порядку чтения Vision:
 на повёрнутой странице порядок чтения даёт обратный порядок столбцов, причём
-суммы при этом сходятся. Скан часто завален на 1–2° — тогда одна и та же
-колонка «уезжает» по x на 0.02–0.03 от строки к строке, поэтому перед
-кластеризацией x исправляется сдвигом (shear), подобранным по минимуму
-разброса столбцов.
+суммы при этом сходятся. Скан часто завален на 1–2° — угол измеряется по
+проекционному профилю изображения (`estimate_skew`), страница разворачивается
+и OCR-ится заново; для остаточного наклона координаты x дополнительно
+исправляются сдвигом (`estimate_shear`).
 
     python3 table_columns.py report.pdf --page 3
     python3 table_columns.py report.pdf --page 3 --deg 90 --json
@@ -18,9 +18,12 @@
 import argparse
 import collections
 import json
+import math
 import os
 import re
 import sys
+
+import fitz
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import vision_ocr  # noqa: E402
@@ -30,13 +33,26 @@ _CACHE_LIMIT = 16
 _cache = collections.OrderedDict()
 
 
-def is_amount(t):
+def _clean_amount(t):
+    """One amount token → '1234.56'-style string or None.
+
+    Cyrillic З/О misreads inside a number ('З 500,00') are repaired only when
+    the whole token is numeric-like (`vision_ocr.fix_number_token`).
+    """
     s = t.strip().replace('\u00a0', ' ').replace(' ', '').replace(',', '.')
-    return bool(AMOUNT_RE.fullmatch(s))
+    if not AMOUNT_RE.fullmatch(s):
+        fixed = vision_ocr.fix_number_token(s)
+        if fixed is not None:
+            s = fixed.replace(',', '.')
+    return s
+
+
+def is_amount(t):
+    return bool(AMOUNT_RE.fullmatch(_clean_amount(t) or ''))
 
 
 def val(t):
-    s = t.strip().replace('\u00a0', ' ').replace(' ', '').replace(',', '.')
+    s = _clean_amount(t) or ''
     try:
         return float(s)
     except ValueError:
@@ -132,6 +148,61 @@ def estimate_shear(pts, tol=0.010, span=0.10, step=0.002):
     return round(best[0], 4)
 
 
+def estimate_skew(path, pno, deg=None, dpi=100, max_deg=5.0):
+    """Угол наклона строк скана по проекционному профилю, градусы (CCW).
+
+    Серый рендер 100 dpi → маска тёмных пикселей → для каждого угла дисперсия
+    профиля по строкам (ровные строки текста дают резкие пики). Сначала шаг
+    0.5°, затем уточнение 0.1°. Возвращает None, если нет numpy/PIL.
+    """
+    try:
+        import numpy as np
+        from PIL import Image
+    except Exception:
+        return None
+    with fitz.open(path) as doc:
+        pix = doc.load_page(pno).get_pixmap(dpi=dpi, colorspace=fitz.csGRAY, alpha=False)
+        arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width)
+    im = Image.fromarray(((arr < 128) * 255).astype(np.uint8))
+    if deg:
+        im = im.rotate(deg, resample=Image.BILINEAR, fillcolor=0)
+
+    def score(angle):
+        r = np.asarray(im.rotate(angle, resample=Image.BILINEAR, fillcolor=0))
+        prof = r.sum(axis=1).astype(np.float64)
+        if prof.max() <= 0:
+            return 0.0
+        return float(((prof - prof.mean()) ** 2).mean())
+
+    best_a, best_s = 0.0, score(0.0)
+    a = -max_deg
+    while a <= max_deg + 1e-9:
+        s = score(a)
+        if s > best_s:
+            best_a, best_s = a, s
+        a += 0.5
+    a = best_a - 0.5
+    while a <= best_a + 0.5 + 1e-9:
+        s = score(a)
+        if s > best_s:
+            best_a, best_s = a, s
+        a += 0.1
+    return round(best_a, 2)
+
+
+def derotated_blocks(pdf, pno, deg, angle, dpi):
+    """Повернуть рендер на измеренный наклон и пере-OCR-ить страницу."""
+    img0 = vision_ocr.pdf_page_cgimage(pdf, pno, dpi)
+    if deg:
+        img0 = vision_ocr.rotated_cgimage(img0, deg)
+    turned = vision_ocr.rotated_cgimage(img0, angle)
+    if not turned:
+        return None
+    bl = vision_ocr.vision_blocks(turned)
+    amts = [b for b in bl if is_amount(b['text'])]
+    return bl if amts else None
+
+
 def analyse(pdf, pno, deg=None, xtol=0.010, ytol=0.008, dpi=250):
     deg = upright_deg(pdf, pno, dpi) if deg is None else deg
     bl = blocks(pdf, pno, deg, dpi)
@@ -143,6 +214,14 @@ def analyse(pdf, pno, deg=None, xtol=0.010, ytol=0.008, dpi=250):
     if not amts:
         return {'page': pno + 1, 'deg': deg, 'columns': [], 'rows': [],
                 'error': 'чисел не найдено'}
+    derotated = False
+    angle = estimate_skew(pdf, pno, deg)
+    if angle is not None and abs(angle) >= 0.3:
+        turned = derotated_blocks(pdf, pno, deg, angle, dpi)
+        if turned:
+            bl = turned
+            amts = [b for b in bl if is_amount(b['text'])]
+            derotated = True
     pts = [(a['x'] + a['w'] / 2, a['y'] + a['h'] / 2) for a in amts]
     k = estimate_shear(pts, tol=xtol)
     xs = [x + k * (y - 0.5) for x, y in pts]
@@ -191,7 +270,7 @@ def analyse(pdf, pno, deg=None, xtol=0.010, ytol=0.008, dpi=250):
             else:                            # форма без «ИТОГО»: Всего = Σ партнёров
                 total_like = abs(sum(v for v in vals[1:] if v) - vals[0]) < 1
         out_rows.append({'y': round(y, 3), 'cells': cells, 'sum_ok': total_like})
-    return {'page': pno + 1, 'deg': deg, 'shear': k,
+    return {'page': pno + 1, 'deg': deg, 'shear': k, 'derotated': derotated,
             'columns': columns, 'rows': out_rows}
 
 
@@ -227,7 +306,8 @@ def main():
     if res.get('error'):
         print(f"стр. {res['page']}: {res['error']}")
         return
-    print(f"стр. {res['page']} (поворот {res['deg']}°, наклон {res.get('shear')}), "
+    print(f"стр. {res['page']} (поворот {res['deg']}°, наклон {res.get('shear')}"
+          f"{', развёрнуто' if res.get('derotated') else ''}), "
           f"столбцов: {len(res['columns'])}")
     for c in res['columns']:
         print(f"  c{c['i']} x={c['x']:.3f} :: {c['header']}")

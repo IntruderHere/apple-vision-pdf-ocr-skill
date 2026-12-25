@@ -15,14 +15,21 @@ and run shell commands; the only hard requirement is macOS.
 `vision_ocr.py` reads a PDF's own text layer only when that layer is genuinely readable — visible text that
 covers a real part of the page. A scan carrying an invisible EDMS stamp ("generated in system X", white on
 white, `opacity 0`, render mode 3) is OCR'd instead of being skipped, so the content is never silently lost.
-Scanned pages are rendered to a CGImage (~150 dpi) and read with Apple Vision (`ru-RU` + `en-US`); raster
-images go straight to Vision. Output is in reading order: one visual line per row, cells of a table row
+Scanned pages are rendered to a CGImage (250 dpi by default) and read with Apple Vision (`ru-RU` + `en-US`);
+raster images go straight to Vision. Output is in reading order: one visual line per row, cells of a table row
 joined by a tab.
 
 ### Features
 
 - **Page detection** — a page is OCR'd when its *visible* text layer has fewer than 40 characters, or covers
   under 1 % of a page that carries images. `--force-ocr` overrides the check.
+- **Accuracy first** — default render is 250 dpi: measured on 8-9 pt numeric tables, 150 dpi loses 1-2 % of
+  amounts (and reads `,08` as `.08` with confidence 1.0), 250 dpi reads them exactly at the same cost.
+  `--normalize` cleans numeric artifacts (`746 703.08` → `746 703,08`, `№`), and `check_inn` / `check_ogrn` /
+  `check_snils` / `repair_requisites()` validate requisites by checksum — the only failure signal that needs
+  no ground truth, because Vision confidence stays at 1.0 even on wrong digits.
+- **Vocabulary and language** — `--custom-words` passes a vocabulary (КС-2, СМР, names) to Vision;
+  `--auto-lang` lets it detect the page language.
 - **Images** — PNG/JPG/TIFF/HEIC via ImageIO; PIL only as a fallback for exotic formats.
 - **Reading order** — blocks are grouped into visual lines by bbox overlap, sorted top→bottom, cells joined
   with a tab; text-layer pages go through the same path. `--raw` keeps Vision's own order for debugging.
@@ -33,8 +40,14 @@ joined by a tab.
 - **Table rows** — `scripts/vision_table_row.py` prints the cells of one table row left to right; `--json`
   for machine use. `--page` is 1-based across all CLIs.
 - **Matrix tables** — `scripts/table_columns.py` assigns numbers to columns by x-coordinate (not by reading
-  order), estimates scan skew, binds column headers from the header band and finds the ИТОГО/Всего row by sum
-  convergence; `--try-all` tries 0/90/180/270°, a 180° flip is detected from block geometry.
+  order), binds column headers from the header band and finds the ИТОГО/Всего row by sum convergence;
+  `--try-all` tries 0/90/180/270°, a 180° flip is detected from block geometry. Scan skew is measured from
+  the image projection profile (`estimate_skew`) and the page is rotated before OCR.
+- **Structured tables** — `scripts/vision_tables.py` calls the Swift-only `RecognizeDocumentsRequest`
+  (macOS 26+) and returns the real grid: rows, columns, merged cells with `rowRange`/`columnRange`;
+  falls back to `table_columns.py` when Swift or the API is unavailable (`--engine swift|columns`).
+- **Accuracy eval** — `scripts/eval_accuracy.py` measures CER and number exact-match across dpi on generated
+  fixtures; `--manifest real.json` runs your own scanned PDFs against reference text.
 - **CLI** — `--pages 1-5,9`, `--force-ocr`, `--json` (per-page text, or blocks with bboxes and confidence),
   `--raw`, `--workers`, `--dpi`. One bad file no longer aborts a batch, and files are dispatched by content,
   not by extension.
@@ -47,6 +60,8 @@ joined by a tab.
 - macOS (Apple Vision is a system framework; nothing else can run it)
 - System Python 3 with the pyobjc frameworks `Vision` and `Quartz`
 - PyMuPDF; Pillow only as a fallback for unusual image formats
+- Optional: numpy + Pillow for scan-skew measurement in `table_columns.py`
+- Optional: Swift toolchain (Xcode Command Line Tools) for structured tables (`vision_tables.py`)
 
 ```bash
 pip3 install pyobjc-framework-Vision pyobjc-framework-Quartz PyMuPDF Pillow
@@ -125,6 +140,7 @@ for matched, lines in vision_ocr.crop_ocr("act.pdf", 0, "Итого", row=True, 
 
 ```bash
 python3 scripts/selftest.py         # full suite, ~10–15 s
+python3 scripts/eval_accuracy.py    # CER and number accuracy by dpi
 python3 scripts/selftest.py --keep  # keep the generated fixtures and print their path
 ```
 
@@ -135,7 +151,10 @@ python3 scripts/selftest.py --keep  # keep the generated fixtures and print thei
 | `SKILL.md` | The skill itself: strategy, pyobjc pitfalls, reading order, form-header playbook, verification |
 | `vision_ocr.py` | CLI + library (`ocr_pdf`, `ocr_pdf_pages`, `vision_blocks`, `reading_order`, `crop_ocr`, `pdf_page_cgimage`, `pdf_region_cgimage`) |
 | `scripts/vision_table_row.py` | One table row by label: `render_page`, `ocr_bboxes`, `--json` |
-| `scripts/table_columns.py` | Matrix table: columns by x-coordinate, skew correction, header binding, ИТОГО row by sums |
+| `scripts/table_columns.py` | Matrix table: columns by x-coordinate, skew measurement and rotation, header binding, ИТОГО row by sums |
+| `scripts/vision_tables.py` | Structured tables via Swift Vision `RecognizeDocumentsRequest`; falls back to `table_columns.py` |
+| `scripts/vision_tables.swift` | The Swift helper (compiled to `~/.cache/apple-vision-pdf-ocr/vision_tables_bin` on first use) |
+| `scripts/eval_accuracy.py` | Accuracy harness: CER and number exact-match by dpi on fixtures or real scans (`--manifest`) |
 | `scripts/make_test_scan.py` | Writes the three base fixtures (text PDF, PNG, scan PDF) |
 | `scripts/selftest.py` | Full self-test on generated fixtures |
 | `references/upd.md` | Universal transfer document (УПД): key fields, totals line, how to verify sums |
@@ -161,14 +180,21 @@ python3 scripts/selftest.py --keep  # keep the generated fixtures and print thei
 `vision_ocr.py` читает собственный текстовый слой PDF только если тот действительно читаем — это видимый
 текст, занимающий реальную часть страницы. Скан с невидимой печатью ЭДО («сформировано в системе …», белым
 по белому, `opacity 0`, render mode 3) уходит в OCR, а не пропускается, поэтому содержимое не теряется
-молча. Страницы-сканы рендерятся в CGImage (~150 dpi) и распознаются Apple Vision (`ru-RU` + `en-US`);
-растровые картинки отправляются в Vision напрямую. Вывод — в порядке чтения: одна визуальная строка на
-строку, клетки строки таблицы склеены табом.
+молча. Страницы-сканы рендерятся в CGImage (250 dpi по умолчанию) и распознаются Apple Vision (`ru-RU` +
+`en-US`); растровые картинки отправляются в Vision напрямую. Вывод — в порядке чтения: одна визуальная
+строка на строку, клетки строки таблицы склеены табом.
 
 ### Возможности
 
 - **Детект страницы** — страница уходит в OCR, если её *видимый* текстовый слой короче 40 символов или
   занимает меньше 1 % площади страницы с картинками. `--force-ocr` отключает проверку.
+- **Точность прежде всего** — рендер по умолчанию 250 dpi: замер на числовых таблицах 8–9 pt показал, что
+  150 dpi теряет 1–2 % сумм (и читает `,08` как `.08` при confidence 1.0), а 250 dpi читает все при той же
+  стоимости. `--normalize` чистит артефакты чисел (`746 703.08` → `746 703,08`, `№`), а `check_inn` /
+  `check_ogrn` / `check_snils` / `repair_requisites()` проверяют реквизиты по контрольной сумме — это
+  единственный сигнал ошибки без эталона, поскольку confidence у Vision остаётся 1.0 даже при неверных цифрах.
+- **Словарь и язык** — `--custom-words` передаёт Vision словарь (КС-2, СМР, названия контрагентов);
+  `--auto-lang` включает автоопределение языка страницы.
 - **Картинки** — PNG/JPG/TIFF/HEIC через ImageIO; PIL только как fallback для экзотических форматов.
 - **Порядок чтения** — блоки собираются в визуальные строки по перекрытию bbox, сортируются сверху вниз,
   клетки склеиваются табом; страницы с текстовым слоем идут тем же путём. `--raw` оставляет порядок Vision
@@ -181,9 +207,14 @@ python3 scripts/selftest.py --keep  # keep the generated fixtures and print thei
 - **Строки таблиц** — `scripts/vision_table_row.py` печатает клетки одной строки слева→направо; `--json`
   для машинной обработки. `--page` во всех CLI — с 1.
 - **Матричные таблицы** — `scripts/table_columns.py` назначает числа столбцам по x-координате (а не по
-  порядку чтения), оценивает наклон скана, привязывает названия колонок из шапки и находит строку
-  ИТОГО/Всего по сходимости сумм; `--try-all` перебирает 0/90/180/270°, переворот на 180° определяется по
-  геометрии блоков.
+  порядку чтения), привязывает названия колонок из шапки и находит строку ИТОГО/Всего по сходимости сумм;
+  `--try-all` перебирает 0/90/180/270°, переворот на 180° определяется по геометрии блоков. Наклон скана
+  измеряется по проекционному профилю изображения (`estimate_skew`), страница разворачивается перед OCR.
+- **Структурные таблицы** — `scripts/vision_tables.py` вызывает Swift-API `RecognizeDocumentsRequest`
+  (macOS 26+) и возвращает настоящую сетку: строки, столбцы, объединённые ячейки (`rowRange`/`columnRange`);
+  без Swift или пустом результате автоматически откатывается на `table_columns.py` (`--engine swift|columns`).
+- **Метрика точности** — `scripts/eval_accuracy.py` считает CER и точность чисел по dpi на синтетических
+  образцах; `--manifest real.json` прогоняет ваши сканы против эталонного текста.
 - **CLI** — `--pages 1-5,9`, `--force-ocr`, `--json` (текст по страницам либо блоки с bbox и confidence),
   `--raw`, `--workers`, `--dpi`. Битый файл больше не обрывает пакет, а тип файла определяется по
   содержимому, а не по расширению.
@@ -196,6 +227,8 @@ python3 scripts/selftest.py --keep  # keep the generated fixtures and print thei
 - macOS (Apple Vision — системный фреймворк, вне macOS работать не будет)
 - Системный Python 3 с pyobjc-фреймворками `Vision` и `Quartz`
 - PyMuPDF; Pillow — только как fallback для редких форматов картинок
+- Опционально: numpy + Pillow для измерения наклона в `table_columns.py`
+- Опционально: Swift (Xcode Command Line Tools) для структурных таблиц (`vision_tables.py`)
 
 ```bash
 pip3 install pyobjc-framework-Vision pyobjc-framework-Quartz PyMuPDF Pillow
@@ -274,6 +307,7 @@ for matched, lines in vision_ocr.crop_ocr("акт.pdf", 0, "Итого", row=Tru
 
 ```bash
 python3 scripts/selftest.py         # весь набор проверок, ~10–15 с
+python3 scripts/eval_accuracy.py    # CER и точность чисел по dpi
 python3 scripts/selftest.py --keep  # оставить сгенерированные образцы и напечатать путь
 ```
 
@@ -284,7 +318,10 @@ python3 scripts/selftest.py --keep  # оставить сгенерирован�
 | `SKILL.md` | Сам скилл: стратегия, подводные камни pyobjc, порядок чтения, шапка бланков, верификация |
 | `vision_ocr.py` | CLI + библиотека (`ocr_pdf`, `ocr_pdf_pages`, `vision_blocks`, `reading_order`, `crop_ocr`, `pdf_page_cgimage`, `pdf_region_cgimage`) |
 | `scripts/vision_table_row.py` | Одна строка таблицы по метке: `render_page`, `ocr_bboxes`, `--json` |
-| `scripts/table_columns.py` | Матричная таблица: столбцы по x-координате, поправка наклона, привязка шапки, строка ИТОГО по суммам |
+| `scripts/table_columns.py` | Матричная таблица: столбцы по x-координате, измерение и разворот наклона, привязка шапки, строка ИТОГО по суммам |
+| `scripts/vision_tables.py` | Структурные таблицы через Swift Vision `RecognizeDocumentsRequest`, откат на `table_columns.py` |
+| `scripts/vision_tables.swift` | Swift-обёртка (компилируется в `~/.cache/apple-vision-pdf-ocr/vision_tables_bin` при первом вызове) |
+| `scripts/eval_accuracy.py` | Метрика качества: CER и точность чисел по dpi на образцах или реальных сканах (`--manifest`) |
 | `scripts/make_test_scan.py` | Пишет три базовых образца (текстовый PDF, PNG, PDF-скан) |
 | `scripts/selftest.py` | Полная самопроверка на сгенерированных образцах |
 | `references/upd.md` | УПД: ключевые поля, строка итогов, как проверять суммы |

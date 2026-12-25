@@ -2,8 +2,10 @@
 """Apple Vision OCR for PDFs and images on macOS (pyobjc required).
 
 Usage:
-    python3 vision_ocr.py FILE [FILE...] [--workers N] [--dpi 150]
+    python3 vision_ocr.py FILE [FILE...] [--workers N] [--dpi 250]
                                [--force-ocr] [--pages 1-5,9] [--raw] [--json]
+                               [--normalize] [--custom-words "КС-2,СМР"]
+                               [--auto-lang]
 
 - PDF: a page goes to Vision unless it has a *readable* text layer: the layer
   must be visible (not render-mode-3 / white watermark text, as EDMS and
@@ -12,6 +14,11 @@ Usage:
 - Output: text in reading order — blocks of one visual line are joined by a
   tab, lines run top to bottom. '--- page N ---' markers for PDFs, per-page
   '[OCR ERROR ...]' markers on failure.
+- Default render is 250 dpi (DEFAULT_DPI): 150 dpi loses 1-2 % of amounts on
+  8-9 pt tables; 250 reads them exactly at the same cost.
+- [--normalize] fixes numeric artifacts (746 703.08 → 746 703,08, №).
+  Checksum helpers (check_inn, check_ogrn, check_snils, repair_requisites)
+  validate requisites without ground truth.
 """
 import argparse
 import functools
@@ -34,6 +41,12 @@ except Exception:  # pragma: no cover - pyobjc is required at runtime only
 # this, or when the layer covers almost nothing while the page carries images.
 _TEXT_MIN_CHARS = 40
 _TEXT_MIN_AREA_SHARE = 0.01
+
+# Default render resolution for OCR. Measured on 8-9 pt numeric tables: 150 dpi
+# misses ~1-2 % of amounts (and misreads ',08' as '.08' with confidence 1.0),
+# 250 dpi reads them exactly; the Vision call dominates, so the cost is the same.
+DEFAULT_DPI = 250
+DEFAULT_LANGUAGES = ("ru-RU", "en-US")
 
 
 # ---------------------------------------------------------------- pools ---
@@ -223,7 +236,7 @@ def _cgimage_from_png(tmp_path):
     return Quartz.CGImageSourceCreateImageAtIndex(src, 0, None)
 
 
-def pdf_page_cgimage(path, page_index, dpi=150, tmpdir=None):
+def pdf_page_cgimage(path, page_index, dpi=DEFAULT_DPI, tmpdir=None):
     """CGImage of one PDF page: Quartz render, PyMuPDF+PNG fallback.
 
     NOTE: no manual CFRelease/CGContextRelease/CGPDFDocumentClose calls —
@@ -335,7 +348,7 @@ def _cgimage_from_pixmap(pix):
         Quartz.kCGRenderingIntentDefault)
 
 
-def _pdf_page_cgimage_fitz(path, page_index, dpi=150, tmpdir=None):
+def _pdf_page_cgimage_fitz(path, page_index, dpi=DEFAULT_DPI, tmpdir=None):
     """Fallback: render the page with PyMuPDF, straight into a CGImage.
 
     No PNG on disk: a file-backed image decodes lazily, so the temp file used
@@ -357,16 +370,23 @@ def _pdf_page_cgimage_fitz(path, page_index, dpi=150, tmpdir=None):
 
 
 # ------------------------------------------------------------------ OCR ---
-def vision_blocks(cgimage, min_confidence=0.0):
+def vision_blocks(cgimage, min_confidence=0.0, languages=None,
+                  custom_words=None, auto_detect_language=False):
     """Vision OCR with geometry: one dict per text block.
 
     Keys: text, confidence, x, y, w, h — normalised 0..1, origin BOTTOM-left
     (Vision `boundingBox()`). Raises RuntimeError when Vision itself fails:
     an empty list must mean "nothing recognised", not "the request broke".
+    `custom_words` biases reading towards document vocabulary (КС-2, СМР,
+    counterparty names); `languages` order matters — the first is primary.
     """
     import Vision
     req = Vision.VNRecognizeTextRequest.alloc().init()
-    req.setRecognitionLanguages_(["ru-RU", "en-US"])
+    req.setRecognitionLanguages_(list(languages or DEFAULT_LANGUAGES))
+    if custom_words:
+        req.setCustomWords_(list(custom_words))
+    if auto_detect_language:
+        req.setAutomaticallyDetectsLanguage_(True)
     req.setRecognitionLevel_(Vision.VNRequestTextRecognitionLevelAccurate)
     req.setUsesLanguageCorrection_(True)
     handler = Vision.VNImageRequestHandler.alloc().initWithCGImage_options_(cgimage, None)
@@ -400,14 +420,15 @@ def vision_blocks(cgimage, min_confidence=0.0):
 
 
 def rotated_cgimage(cgimage, degrees):
-    """Rotate a CGImage by 90/180/270 degrees (counter-clockwise)."""
+    """Rotate a CGImage by any angle (counter-clockwise), expanding the canvas."""
+    import math
     import Quartz
-    W = int(Quartz.CGImageGetWidth(cgimage))
-    H = int(Quartz.CGImageGetHeight(cgimage))
-    if degrees in (90, 270):
-        w, h = H, W
-    else:
-        w, h = W, H
+    W = float(Quartz.CGImageGetWidth(cgimage))
+    H = float(Quartz.CGImageGetHeight(cgimage))
+    rad = math.radians(degrees)
+    cos, sin = abs(math.cos(rad)), abs(math.sin(rad))
+    w = int(math.ceil(W * cos + H * sin))
+    h = int(math.ceil(W * sin + H * cos))
     cs = Quartz.CGColorSpaceCreateDeviceRGB()
     ctx = Quartz.CGBitmapContextCreate(
         None, max(1, w), max(1, h), 8, 0, cs, Quartz.kCGImageAlphaPremultipliedLast)
@@ -416,7 +437,7 @@ def rotated_cgimage(cgimage, degrees):
     Quartz.CGContextSetRGBFillColor(ctx, 1, 1, 1, 1)
     Quartz.CGContextFillRect(ctx, Quartz.CGRectMake(0, 0, max(1, w), max(1, h)))
     Quartz.CGContextTranslateCTM(ctx, w / 2.0, h / 2.0)
-    Quartz.CGContextRotateCTM(ctx, degrees * 3.141592653589793 / 180.0)
+    Quartz.CGContextRotateCTM(ctx, rad)
     Quartz.CGContextTranslateCTM(ctx, -W / 2.0, -H / 2.0)
     Quartz.CGContextDrawImage(ctx, Quartz.CGRectMake(0, 0, W, H), cgimage)
     return Quartz.CGBitmapContextCreateImage(ctx)
@@ -434,7 +455,7 @@ def _heading_score(blocks):
     return tallest['y'] + tallest['h'] / 2.0
 
 
-def ocr_upright(cgimage, min_confidence=0.0):
+def ocr_upright(cgimage, min_confidence=0.0, **kw):
     """Vision blocks of an image, rotated upright if the page is sideways.
 
     Vision recognises text at any angle but reports bboxes in the unrotated
@@ -442,8 +463,10 @@ def ocr_upright(cgimage, min_confidence=0.0):
     page pays for the extra passes; an upright page is never re-rotated, and
     180°-rotated scans are left as Vision reads them (there is no cheap signal
     that says which way round a page is — crop/rotate it upright beforehand).
+    Extra keyword arguments go to `vision_blocks` (languages, custom_words,
+    auto_detect_language).
     """
-    blocks = vision_blocks(cgimage, min_confidence=min_confidence)
+    blocks = vision_blocks(cgimage, min_confidence=min_confidence, **kw)
     if not looks_rotated(blocks):
         return blocks
     candidates = []
@@ -451,7 +474,7 @@ def ocr_upright(cgimage, min_confidence=0.0):
         turned = rotated_cgimage(cgimage, degrees)
         if not turned:
             continue
-        alt = vision_blocks(turned, min_confidence=min_confidence)
+        alt = vision_blocks(turned, min_confidence=min_confidence, **kw)
         if alt and not looks_rotated(alt):
             candidates.append(alt)
     if not candidates:
@@ -525,19 +548,19 @@ def reading_order(blocks, sep='\t'):
     return out
 
 
-def vision_ocr_lines(cgimage, ordered=True, sep='\t'):
+def vision_ocr_lines(cgimage, ordered=True, sep='\t', **kw):
     """OCR a CGImage → list of strings (one per visual line)."""
-    blocks = ocr_upright(cgimage)
+    blocks = ocr_upright(cgimage, **kw)
     if not ordered:
         return [b['text'] for b in blocks]
     return reading_order(blocks, sep=sep)
 
 
 @_scoped
-def vision_page(path, page_index, dpi=150, ordered=True):
+def vision_page(path, page_index, dpi=DEFAULT_DPI, ordered=True, **kw):
     """OCR one PDF page: text, one visual line per output line."""
     img = pdf_page_cgimage(path, page_index, dpi)
-    return '\n'.join(vision_ocr_lines(img, ordered=ordered))
+    return '\n'.join(vision_ocr_lines(img, ordered=ordered, **kw))
 
 
 # -------------------------------------------------- high-res re-OCR (crop) ---
@@ -631,6 +654,136 @@ def crop_ocr(path, page_index, needle, det_dpi=300, dpi=800, pad=25,
         return results
 
 
+# ------------------------------------------- numeric cleanup and checksums ---
+# Vision misreads Russian amounts with a decimal point ("746 703.08" instead of
+# "746 703,08") with confidence 1.0, so confidence cannot flag it. These helpers
+# clean the frequent artifacts and validate requisites by their checksums — a
+# checksum failure is the only signal of a wrong read that needs no ground truth.
+_DECIMAL_DOT = re.compile(r'(?<![\d.])(\d{1,3}(?:[ \u00a0]\d{3})+|\d+)\.(\d{2})(?![\d.])')
+_NO_RE = re.compile(r'(?<![A-Za-zА-Яа-яЁё])N\s*[ºoоO0](?![а-яёa-zА-ЯЁё])')
+_CONFUSABLE = str.maketrans({'О': '0', 'о': '0', 'O': '0', 'o': '0',
+                             'З': '3', 'з': '3', 'І': '1', 'I': '1', 'l': '1'})
+
+
+def fix_decimal_commas(text):
+    """'746 703.08' → '746 703,08'; dates like 01.02.2024 stay untouched."""
+    return _DECIMAL_DOT.sub(r'\1,\2', text)
+
+
+def normalize_ocr_text(text):
+    """Numeric/requisite artifacts of Vision: NBSP, №, decimal dots.
+
+    Applied by `--normalize`; do not rewrite the original digits otherwise.
+    """
+    text = _SPACE_VARIANTS.sub(' ', text.replace('\r\n', '\n').replace('\r', '\n'))
+    text = _NO_RE.sub('№ ', text)
+    text = re.sub(r'№ {2,}', '№ ', text)
+    return fix_decimal_commas(text)
+
+
+def fix_number_token(token):
+    """Digits of a numeric token with О/З/I misreads: '17О1' → '1701'.
+
+    Only tokens that already contain a digit and consist solely of digits and
+    confusable glyphs (plus spaces, dashes, decimal separators) are rewritten;
+    words are untouched. Returns None when the token is not numeric-like.
+    """
+    compact = re.sub(r'[\s\u00a0]', '', token)
+    if not compact or not any(c.isdigit() for c in compact):
+        return None
+    allowed = set('0123456789ОоOoЗзІIl-.,')
+    if not set(compact) <= allowed:
+        return None
+    return compact.translate(_CONFUSABLE)
+
+
+def _digits_only(value):
+    return re.sub(r'\D', '', value or '')
+
+
+def check_inn(value):
+    """ИНН 10 (org) or 12 (person) digits: boolean, or None if not an ИНН."""
+    d = _digits_only(value)
+    if len(d) not in (10, 12):
+        return None
+    w = {10: ([2, 4, 10, 3, 5, 9, 4, 6, 8], 9),
+         12: ([7, 2, 4, 10, 3, 5, 9, 4, 6, 8], [11, 10])}[len(d)]
+    def digit(coeffs):
+        return (sum(int(x) * c for x, c in zip(d, coeffs)) % 11) % 10
+    if len(d) == 10:
+        return digit(w[0]) == int(d[9])
+    return digit(w[0]) == int(d[10]) and digit(w[1]) == int(d[11])
+
+
+def check_ogrn(value):
+    """ОГРН (13) / ОГРНИП (15): boolean, or None if not one."""
+    d = _digits_only(value)
+    if len(d) not in (13, 15):
+        return None
+    mod = 11 if len(d) == 13 else 13
+    return (int(d[:-1]) % mod) % 10 == int(d[-1])
+
+
+def check_snils(value):
+    """СНИЛС 11 digits: boolean, or None if not one."""
+    d = _digits_only(value)
+    if len(d) != 11:
+        return None
+    s = sum(int(d[i]) * (9 - i) for i in range(9))
+    if s < 100:
+        return s == int(d[9:])
+    if s in (100, 101):
+        return int(d[9:]) == 0
+    return s % 101 % 100 == int(d[9:])
+
+
+def check_requisite(value):
+    """Try the known checksums; returns (kind, ok) or (None, None)."""
+    for kind, fn in (('ИНН', check_inn), ('ОГРН', check_ogrn), ('СНИЛС', check_snils)):
+        ok = fn(value)
+        if ok is not None:
+            return kind, ok
+    return None, None
+
+
+@_scoped
+def repair_requisites(path, page_index, dpi=DEFAULT_DPI, reread_dpi=800):
+    """Validate ИНН/ОГРН/СНИЛС blocks on a page and re-read the failing ones.
+
+    OCR misreads are often invisible (confidence stays high); a failed checksum
+    is the tell. Each suspicious block is re-OCR'd from its own high-resolution
+    crop; the result is 'fixed' when the new digits pass the checksum.
+    Returns a list of dicts: kind, original, reread, ok, fixed.
+    """
+    img = pdf_page_cgimage(path, page_index, dpi)
+    out = []
+    with _pool_scope():
+        for b in vision_blocks(img):
+            kind, ok = check_requisite(b['text'])
+            if kind is None or ok:
+                if kind and ok:
+                    out.append({'kind': kind, 'original': b['text'],
+                                'reread': None, 'ok': True, 'fixed': False,
+                                'corrected': b['text']})
+                continue
+            box = (b['x'], b['y'], b['x'] + b['w'], b['y'] + b['h'])
+            sub = pdf_region_cgimage(path, page_index, box, reread_dpi, pad_px=12)
+            candidates = [t for t in (vision_ocr_lines(sub) if sub else [])]
+            fixed = None
+            for cand in candidates:
+                for token in re.findall(r'[\d\s\-]{10,}', cand):
+                    k2, ok2 = check_requisite(token)
+                    if k2 == kind and ok2:
+                        fixed = token
+                        break
+                if fixed:
+                    break
+            out.append({'kind': kind, 'original': b['text'],
+                        'reread': candidates,
+                        'ok': False, 'fixed': bool(fixed), 'corrected': fixed})
+    return out
+
+
 # ------------------------------------------------------------- documents ---
 def _default_workers():
     return max(1, min(4, os.cpu_count() or 1))
@@ -664,8 +817,9 @@ def _parse_pages(spec, page_count):
 
 
 @_scoped
-def ocr_pdf_pages(path, dpi=150, workers=None, progress=None,
-                  force_ocr=False, pages=None):
+def ocr_pdf_pages(path, dpi=DEFAULT_DPI, workers=None, progress=None,
+                  force_ocr=False, pages=None, languages=None,
+                  custom_words=None, auto_detect_language=False):
     """Per-page OCR result of a PDF.
 
     Returns a list of (page_no_1based, kind, payload) sorted by page, where
@@ -674,6 +828,7 @@ def ocr_pdf_pages(path, dpi=150, workers=None, progress=None,
     iterable of ints); `force_ocr` OCRs every selected page regardless of its
     text layer. `progress(page_index, text)` fires as pages finish, so with
     workers > 1 the call order follows completion, not page numbers.
+    `languages`, `custom_words`, `auto_detect_language` go to `vision_blocks`.
     """
     results = {}
     with fitz.open(path) as doc:
@@ -712,6 +867,9 @@ def ocr_pdf_pages(path, dpi=150, workers=None, progress=None,
         workers = int(workers) if workers else _default_workers()
         workers = max(1, min(workers, 32))
 
+        vision_kw = dict(languages=languages, custom_words=custom_words,
+                         auto_detect_language=auto_detect_language)
+
         def _job(page_index):
             # Every worker thread needs its own autorelease pool for the page
             # it renders and OCRs: the outer pool lives on the calling thread,
@@ -721,7 +879,7 @@ def ocr_pdf_pages(path, dpi=150, workers=None, progress=None,
             with _pool_scope():
                 try:
                     img = pdf_page_cgimage(path, page_index, dpi)
-                    return page_index, 'blocks', ocr_upright(img)
+                    return page_index, 'blocks', ocr_upright(img, **vision_kw)
                 except Exception as e:
                     return page_index, 'error', f'[OCR ERROR p{page_index + 1}: {e}]'
 
@@ -748,12 +906,15 @@ def ocr_pdf_pages(path, dpi=150, workers=None, progress=None,
             for page_no in sorted(results)]
 
 
-def ocr_pdf(path, dpi=150, workers=None, progress=None, force_ocr=False, pages=None):
+def ocr_pdf(path, dpi=DEFAULT_DPI, workers=None, progress=None, force_ocr=False,
+            pages=None, languages=None, custom_words=None,
+            auto_detect_language=False):
     """Return full text of a PDF: text layer where trustworthy, OCR elsewhere."""
     out = []
     for page_no, kind, payload in ocr_pdf_pages(
             path, dpi=dpi, workers=workers, progress=progress,
-            force_ocr=force_ocr, pages=pages):
+            force_ocr=force_ocr, pages=pages, languages=languages,
+            custom_words=custom_words, auto_detect_language=auto_detect_language):
         body = '\n'.join(reading_order(payload)) if kind == 'blocks' else payload
         out.append(f'--- page {page_no} ---\n{body}')
     return '\n\n'.join(out)
@@ -778,7 +939,7 @@ def _image_cgimage_via_pil(path):
             pass
 
 
-def image_blocks(path, min_confidence=0.0):
+def image_blocks(path, min_confidence=0.0, **kw):
     """Vision blocks of a raster image (png/jpg/tiff/heic/...)."""
     import Quartz
     with _pool_scope():
@@ -790,12 +951,12 @@ def image_blocks(path, min_confidence=0.0):
             img = _image_cgimage_via_pil(path)
         if img is None:
             raise RuntimeError(f'cannot read image: {path}')
-        return ocr_upright(img, min_confidence=min_confidence)
+        return ocr_upright(img, min_confidence=min_confidence, **kw)
 
 
-def ocr_image(path):
+def ocr_image(path, **kw):
     """OCR a raster image file (png/jpg/tiff/...) via Apple Vision."""
-    return '\n'.join(reading_order(image_blocks(path)))
+    return '\n'.join(reading_order(image_blocks(path, **kw)))
 
 
 # ------------------------------------------------------------------- CLI ---
@@ -825,16 +986,24 @@ def main():
     ap.add_argument('files', nargs='+', help='PDF or image files')
     ap.add_argument('--workers', type=int, default=None,
                     help='parallel OCR threads for PDFs (default: min(4, CPUs), max 32)')
-    ap.add_argument('--dpi', type=_positive_int, default=150)
+    ap.add_argument('--dpi', type=_positive_int, default=DEFAULT_DPI)
     ap.add_argument('--force-ocr', action='store_true',
                     help='OCR every selected page, ignore its text layer')
     ap.add_argument('--pages', default=None,
                     help="PDF pages to process, 1-based, e.g. '1-5,9'")
+    ap.add_argument('--custom-words', default=None,
+                    help='comma-separated vocabulary for Vision (КС-2, СМР, names)')
+    ap.add_argument('--auto-lang', action='store_true',
+                    help='let Vision detect the page language itself')
+    ap.add_argument('--normalize', action='store_true',
+                    help='clean numeric artifacts (746 703.08 → 746 703,08, №)')
     ap.add_argument('--raw', action='store_true',
                     help='keep Vision block order instead of reading order')
     ap.add_argument('--json', action='store_true',
                     help='emit JSON: per-page text or blocks with bboxes')
     args = ap.parse_args()
+    words = [w.strip() for w in (args.custom_words or '').split(',') if w.strip()]
+    vkw = dict(custom_words=words or None, auto_detect_language=args.auto_lang)
 
     if platform.system() != 'Darwin':
         sys.exit('Apple Vision is available on macOS only.')
@@ -846,7 +1015,8 @@ def main():
         try:
             if is_pdf:
                 pages = ocr_pdf_pages(f, dpi=args.dpi, workers=args.workers,
-                                      force_ocr=args.force_ocr, pages=args.pages)
+                                      force_ocr=args.force_ocr, pages=args.pages,
+                                      **vkw)
                 rendered = []
                 for page_no, kind, body in pages:
                     if kind == 'blocks':
@@ -855,12 +1025,16 @@ def main():
                         else:
                             lines = ([b['text'] for b in body] if args.raw
                                      else reading_order(body))
-                            rendered.append(f'--- page {page_no} ---\n' + '\n'.join(lines))
+                            text = '\n'.join(lines)
+                            if args.normalize:
+                                text = normalize_ocr_text(text)
+                            rendered.append(f'--- page {page_no} ---\n' + text)
                     elif args.json:
                         key = 'error' if kind == 'error' else 'text'
                         rendered.append({'page': page_no, key: body})
                     else:
-                        rendered.append(f'--- page {page_no} ---\n{body}')
+                        text = normalize_ocr_text(body) if args.normalize else body
+                        rendered.append(f'--- page {page_no} ---\n{text}')
                 if args.json:
                     payload.append({'file': f, 'pages': rendered})
                 else:
@@ -869,16 +1043,19 @@ def main():
                     print('\n\n'.join(rendered))
                     print()
             else:
-                blocks = image_blocks(f)
+                blocks = image_blocks(f, **vkw)
                 if args.pages and not args.json:
                     print(f'note: --pages is a PDF option, ignored for {f}', file=sys.stderr)
                 if args.json:
                     payload.append({'file': f, 'pages': [{'page': 1, 'blocks': blocks}]})
                 else:
+                    text = '\n'.join([b['text'] for b in blocks] if args.raw
+                                     else reading_order(blocks))
+                    if args.normalize:
+                        text = normalize_ocr_text(text)
                     if len(args.files) > 1:
                         print(f'=== FILE: {f} ===')
-                    print('\n'.join([b['text'] for b in blocks] if args.raw
-                                    else reading_order(blocks)))
+                    print(text)
                     print()
         except Exception as e:  # keep going: one bad file must not kill the batch
             message = f'ERROR {f}: {e}'

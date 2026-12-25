@@ -2,7 +2,7 @@
 name: apple-vision-pdf-ocr
 display-name: Apple Vision PDF OCR
 description: OCR сканов PDF и картинок через Apple Vision (macOS).
-version: "1.4.1"
+version: "1.5.0"
 author: ivan
 license: MIT
 platforms: [macos]
@@ -32,8 +32,11 @@ Python 3, например `/Library/Frameworks/Python.framework/Versions/3.13/b
    ЭДО/ЭП вида «Сформировано в системе …» — не содержимое страницы. Раньше такой
    «слой» молча отменял OCR, и страница терялась целиком. Флаг `--force-ocr` OCR-ит
    всё принудительно.
-2. **Рендер страницы** в CGImage при 150 dpi (Quartz; PyMuPDF — fallback для ~1–2 %
-   битых PDF). `pdf_page_cgimage()` — единственная точка рендера страницы.
+2. **Рендер страницы** в CGImage при 250 dpi (`DEFAULT_DPI`; Quartz; PyMuPDF — fallback для
+   ~1–2 % битых PDF). `pdf_page_cgimage()` — единственная точка рендера страницы.
+   Замер `scripts/eval_accuracy.py`: на 8–9 pt числовых таблицах 150 dpi теряет
+   1–2 % сумм (и читает `,08` как `.08` при confidence 1.0), 250 dpi читает все;
+   стоимость та же — доминирует вызов Vision, а не рендер.
 3. **OCR**: `VNRecognizeTextRequest`, `["ru-RU", "en-US"]`, Accurate,
    `usesLanguageCorrection`, `VNImageRequestHandler(initWithCGImage_options_)`.
    `vision_blocks()` отдаёт блоки с `text`, `confidence` и bbox `x, y, w, h`
@@ -119,6 +122,39 @@ indices must be integers, not 'str'`, `reading_order(blocks).split(...)` →
    партнёрам может не включать собственные средства, и тогда разница — отдельная
    сумма, которую нельзя терять. Заголовок «Таблица N» может стоять внизу
    листа/на другом краю — искать его текст, а не ориентироваться на место.
+
+## Качество распознавания (включено по умолчанию)
+
+- **dpi 250** (`vision_ocr.DEFAULT_DPI`) — см. «Стратегия». Для быстрого чернового
+  прогона объёмного текста допустимо `--dpi 200`, ниже 150 не опускать.
+- **Чистка чисел**: `--normalize` (или `normalize_ocr_text(text)`) — десятичная
+  точка внутри суммы с пробелами-тысячами (`746 703.08` → `746 703,08`; даты
+  `01.02.2024` не трогаются), `№`, NBSP. `fix_number_token('З 500,00')` →
+  `3500,00` — только для токенов, целиком состоящих из цифр и путаемых глиф
+  (`О/о/O/o`, `З/з`, `І/I/l`); слова не переписываются.
+- **Контрольные суммы реквизитов**: `check_inn` (10/12), `check_ogrn` (13/15),
+  `check_snils` (11), `check_requisite`. `repair_requisites(path, page, dpi)` валидирует
+  их по блокам страницы и перечитывает провалившиеся из кропа 800 dpi: confidence
+  при ошибках остаётся 1.0, поэтому контрольная сумма — единственный сигнал сбоя
+  без эталона. Провал суммы — повод проверить кропом/вручную, а не править цифры.
+- **Словарь и язык**: у `vision_blocks`/CLI есть `custom_words` (`--custom-words
+  "КС-2,СМР,ООО Ромашка"`) и `auto_detect_language` (`--auto-lang`); порядок языков
+  `ru-RU, en-US` — первый первичный.
+- **Структурные таблицы**: `scripts/vision_tables.py report.pdf --page 3` использует
+  Swift-API `RecognizeDocumentsRequest` (macOS 26+, компилирует `vision_tables.swift`
+  в кэш при первом вызове): возвращает готовую сетку — строки, столбцы, объединённые
+  ячейки (`rowRange`/`columnRange`). Это предпочтительный путь для таблиц; если API
+  не дал таблицу или нет Swift — автоматический откат на `table_columns.py`
+  (`--engine swift|columns` — принудительно). Свои артефакты OCR остаются
+  (`Bcero`, `З 500,00`) — чистите `--normalize`.
+- **Наклон скана**: `table_columns.py` измеряет угол по проекционному профилю
+  изображения (поиск угла с максимумом дисперсии строк, шаг 0.5°→0.1°) и, если
+  |угол| ≥ 0.3°, разворачивает рендер перед OCR (`derotated: true` в JSON).
+  `estimate_shear` остаётся только поправкой координат столбцов.
+- **Метрика**: `scripts/eval_accuracy.py` — CER и точность чисел по dpi на
+  синтетических образцах; `--manifest real.json` (`[{"pdf": "...", "text_file": "..."}]`)
+  прогоняет ваши реальные сканы с эталонным текстом. Меняете dpi/настройки —
+  прогоняйте до/после, а не «на глаз».
 
 ## Подводные камни pyobjc (важно!)
 
@@ -262,8 +298,17 @@ python3 /path/to/this/skill/scripts/selftest.py --keep # оставить обр
 контрагентов, 12-страничный скан) и проверяет порядок чтения, детект слоя,
 `crop_ocr` (включая retry и `row=True`), отсутствие пустых страниц в 4 потока,
 `vision_table_row` (и отказ на `--page 0`), `table_columns` (строку ИТОГО по
-сходимости сумм, названия колонок из шапки, перевёрнутую на 180° страницу) и
-JSON-режим CLI.
+сходимости сумм, названия колонок из шапки, перевёрнутую на 180° страницу,
+разворот наклона 1.2°), `vision_tables` (структурная таблица 4×7, swift или
+откат), чистку чисел и контрольные суммы ИНН/ОГРН/СНИЛС (`repair_requisites`)
+и JSON-режим CLI.
+
+Когда чинишь разбор таблицы, добавляй проверку на **смысл**, а не только на итог: строка
+ИТОГО сходится и при пустом названии колонок, и при неверной ориентации. Фильтр по
+координатам проверяй значением диапазона (`pts` — это `(x, y)`: `r[0]` — x, `r[1]` — y;
+полоса, взятая по x вместо y, остаётся незамеченной, потому что тест смотрел только
+суммы). Селфтест обязан утверждать и имена колонок из шапки, и `deg` на перевёрнутой
+на 180° копии той же фикстуры.
 
 Сам разбор таблицы гоняйте **отдельным процессом** (`table_columns.py` или новый
 `python3 -c`): после десятков циклов PDF → картинка → CGImage в ОДНОМ процессе
@@ -278,13 +323,27 @@ layout всплывает только в опубликованном дере�
 python3 /path/to/this/skill/vision_ocr.py scan.pdf photo.jpg > text.txt
 python3 /path/to/this/skill/vision_ocr.py big.pdf --pages 1-5,9 --json > blocks.json
 python3 /path/to/this/skill/vision_ocr.py scan.pdf --force-ocr --workers 6
+python3 /path/to/this/skill/vision_ocr.py scan.pdf --normalize --custom-words "КС-2,СМР"
+python3 /path/to/this/skill/scripts/eval_accuracy.py
 ```
 
 Библиотека: `ocr_pdf(path)`, `ocr_pdf_pages(path)` (по страницам: `text` / `blocks` /
-`error`), `ocr_image(path)`, `vision_page(path, idx, dpi=150)`,
-`vision_blocks(cgimage)`, `reading_order(blocks)`, `crop_ocr(...)`,
-`pdf_page_cgimage(...)`, `pdf_region_cgimage(...)`.
-CLI: `--pages` (1-based), `--force-ocr`, `--json`, `--raw`, `--workers`, `--dpi`.
+`error`), `ocr_image(path)`, `vision_page(path, idx, dpi=250)`,
+`vision_blocks(cgimage, languages=None, custom_words=None, auto_detect_language=False)`,
+`reading_order(blocks)`, `crop_ocr(...)`,
+`pdf_page_cgimage(...)`, `pdf_region_cgimage(...)`,
+`normalize_ocr_text(text)`, `fix_decimal_commas(text)`, `fix_number_token(token)`,
+`check_inn/check_ogrn/check_snils/check_requisite`, `repair_requisites(path, page)`.
+CLI: `--pages` (1-based), `--force-ocr`, `--json`, `--raw`, `--workers`, `--dpi`,
+`--custom-words`, `--auto-lang`, `--normalize`.
+
+Структурные таблицы (Swift Vision `RecognizeDocumentsRequest`, откат на `table_columns`):
+`python3 /path/to/this/skill/scripts/vision_tables.py report.pdf --page 3`
+(`--engine auto|swift|columns`, `--json`, `--save-json FILE`).
+
+Метрика качества (CER и точность чисел по dpi):
+`python3 /path/to/this/skill/scripts/eval_accuracy.py`
+(`--dpi 150,200,250`, `--manifest real.json`, `--json`).
 
 Столбцы матричной таблицы + строка ИТОГО:
 `python3 /path/to/this/skill/scripts/table_columns.py report.pdf --page 3`

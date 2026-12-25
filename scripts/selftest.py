@@ -385,6 +385,83 @@ def main():
               and any(r['sum_ok'] for r in fdata.get('rows', [])),
               f"deg={fdata.get('deg')} heads={fheads!r} stderr={tf.stderr[:80]}")
 
+        # та же таблица, заваленная на 1.2°: наклон измеряется по проекции
+        # изображения и страница разворачивается перед OCR
+        skew_png = os.path.join(outdir, 'matrix_skew.png')
+        _Im.open(mt_png).rotate(1.2, expand=True,
+                                fillcolor=(255, 255, 255)).save(skew_png)
+        sk = fitz.open()
+        page = sk.new_page(width=720, height=460)
+        page.insert_image(page.rect, filename=skew_png)
+        skew_pdf = os.path.join(outdir, 'matrix_skew.pdf')
+        sk.save(skew_pdf)
+        sk.close()
+        ts = subprocess.run([sys.executable, os.path.join(_HERE, 'table_columns.py'),
+                             skew_pdf, '--page', '1', '--json'],
+                            capture_output=True, text=True, timeout=180)
+        try:
+            sdata = json.loads(ts.stdout)
+        except Exception:                        # noqa: BLE001
+            sdata = {}
+        sheads = ' '.join(c['header'] for c in sdata.get('columns', []))
+        check('table_columns: наклон 1.2° развёрнут, столбцы и ИТОГО на месте',
+              sdata.get('derotated') is True
+              and len(sdata.get('columns', [])) == 5
+              and 'Альфа' in sheads and 'ИТОГО' in sheads
+              and any(r['sum_ok'] for r in sdata.get('rows', [])),
+              f"derot={sdata.get('derotated')} heads={sheads!r} "
+              f"cols={len(sdata.get('columns', []))} stderr={ts.stderr[:80]}")
+
+        # структурные таблицы через Swift Vision API (macOS 26+), с откатом
+        tv = subprocess.run([sys.executable, os.path.join(_HERE, 'vision_tables.py'),
+                             os.path.join(outdir, 'matrix.pdf'), '--page', '1',
+                             '--json'], capture_output=True, text=True, timeout=300)
+        try:
+            vdata = json.loads(tv.stdout)
+        except Exception:                        # noqa: BLE001
+            vdata = {}
+        vt = vdata.get('tables', [])
+        vtext = ' '.join(' '.join(c.get('text', '') for c in r)
+                         for t in vt for r in t.get('rows', []))
+        check('vision_tables: таблица 4×7 с шапкой и ИТОГО (swift или columns)',
+              bool(vt) and vdata.get('engine') in ('swift', 'columns')
+              and 'Альфа' in vtext and '3 500,00' in vtext and 'ИТОГО' in vtext,
+              f"engine={vdata.get('engine')} tables={len(vt)} "
+              f"stderr={tv.stderr.strip()[-80:]}")
+
+    # --- 10. нормализация чисел и контрольные суммы реквизитов
+    check('normalize: 746 703.08 → 746 703,08, даты не тронуты',
+          vision_ocr.fix_decimal_commas('746 703.08 и 01.02.2024')
+          == '746 703,08 и 01.02.2024')
+    check('normalize: № и NBSP', vision_ocr.normalize_ocr_text('Nº\u00a05') == '№ 5')
+    check('fix_number_token: З 500,00 → 3500,00',
+          vision_ocr.fix_number_token('З 500,00') == '3500,00'
+          and vision_ocr.fix_number_token('слово') is None)
+    check('ИНН: 7707083893 верный, 7707083894 нет',
+          vision_ocr.check_inn('7707083893') is True
+          and vision_ocr.check_inn('7707083894') is False)
+    check('ОГРН/СНИЛС контрольные суммы',
+          vision_ocr.check_ogrn('1027700132195') is True
+          and vision_ocr.check_ogrn('1027700132196') is False
+          and vision_ocr.check_snils('112-233-445 95') is True
+          and vision_ocr.check_snils('112-233-445 96') is False)
+
+    # repair_requisites: верный ИНН распознан как ok, неверный — как ошибка
+    form = fitz.open()
+    page = form.new_page(width=595, height=300)
+    page.insert_font(fontname='F1', fontfile=font)
+    page.insert_text((40, 60), 'ИНН 7707083893', fontname='F1', fontsize=12)
+    page.insert_text((40, 100), 'ИНН 7707083894', fontname='F1', fontsize=12)
+    form_pdf = os.path.join(outdir, 'form_inn.pdf')
+    form.save(form_pdf)
+    form.close()
+    rep = vision_ocr.repair_requisites(form_pdf, 0, dpi=250)
+    kinds = [(r['kind'], r['original'], r['ok'], r['fixed']) for r in rep]
+    check('repair_requisites: верный ИНН ok, неверный помечен',
+          any(k == 'ИНН' and '7707083893' in o and ok for k, o, ok, _ in kinds)
+          and any(k == 'ИНН' and '7707083894' in o and not ok for k, o, ok, _ in kinds),
+          str(kinds)[:200])
+
     if args.keep:
         print(f'\nfixtures: {outdir}')
     else:
