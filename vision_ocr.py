@@ -758,6 +758,59 @@ def _same_column(a, b):
     return overlap > 0.5 * min(a['w'], b['w'])
 
 
+def _estimate_row_slope(blocks):
+    """Estimate scan skew dy/dx from block centers so table rows group right.
+
+    A 1-2° skew on a wide 13-column form shifts cell centers by a whole row
+    height from left to right; fixed y-tolerance then mixes adjacent rows
+    («Итого прямые затраты» + numbers of the next rows). We score candidate
+    slopes by how many block pairs (|dx| >= 0.12) align horizontally after
+    y' = y - m*(x-0.5); only a clear improvement over slope 0 is accepted.
+    """
+    if len(blocks) < 10:
+        return 0.0
+    hs = sorted(b['h'] for b in blocks)
+    tol = max(0.003, 0.35 * hs[len(hs) // 2])
+    pts = [(b['x'] + b['w'] / 2.0, b['y'] + b['h'] / 2.0) for b in blocks]
+    pairs = []
+    for i in range(len(pts)):
+        xi, yi = pts[i]
+        for j in range(i + 1, len(pts)):
+            xj, yj = pts[j]
+            dx = xj - xi
+            if abs(dx) < 0.12:
+                continue
+            pairs.append((dx, yj - yi))
+    if len(pairs) < 12:
+        return 0.0
+
+    def score(m):
+        return sum(1 for dx, dy in pairs if abs(dy - m * dx) <= tol)
+
+    base = score(0.0)
+    best = (base, 0.0)
+    for k in range(-30, 31):
+        m = k * 0.002
+        if m == 0.0:
+            continue
+        sc = score(m)
+        if sc > best[0] or (sc == best[0] and abs(m) < abs(best[1])):
+            best = (sc, m)
+    if abs(best[1]) < 0.004 or best[0] - base < max(6, int(0.20 * base)):
+        return 0.0
+    return best[1]
+
+
+def _deskew_blocks(blocks, slope):
+    out = []
+    for b in blocks:
+        nb = dict(b)
+        xc = b['x'] + b['w'] / 2.0
+        nb['y'] = b['y'] - slope * (xc - 0.5)
+        out.append(nb)
+    return out
+
+
 def looks_rotated(blocks):
     """True when most blocks are taller than wide — the page is sideways.
 
@@ -890,11 +943,13 @@ def _merge_split_amount_blocks(blocks):
             if used[i]:
                 continue
             ta = a['text'].strip()
+            groups = ta.replace('\u00a0', ' ').split()
+            grouped_thousands = (len(groups) >= 2 and len(groups[-1]) == 3 and
+                                 all(g.isdigit() for g in groups))
             can_start = (_INT_FRAG_RE.fullmatch(ta or 'x')
                          and not _COMPLETE_AMOUNT_RE.fullmatch(ta)
                          and _has_digit(ta)
-                         and (' ' in ta or '\u00a0' in ta or
-                              len(_digits_compact(ta)) >= 4))
+                         and (grouped_thousands or len(_digits_compact(ta)) >= 4))
             if not can_start:
                 out.append(a)
                 continue
@@ -969,9 +1024,14 @@ def reading_order(blocks, sep='\t', _repair=True, _fix_company=True):
     PDF text spans or wrapped cells are glued by `_merge_split_amount_blocks`
     using block geometry; pass `_repair=False` for the raw grouping.
     """
+    rotated = looks_rotated(blocks)
+    if not rotated:
+        slope = _estimate_row_slope(blocks)
+        if slope:
+            blocks = _deskew_blocks(blocks, slope)
     if _repair:
         blocks = _merge_split_amount_blocks(blocks)
-    if looks_rotated(blocks):
+    if rotated:
         columns = []
         for b in sorted(blocks, key=lambda b: (b['x'], b['y'])):
             for column in columns:

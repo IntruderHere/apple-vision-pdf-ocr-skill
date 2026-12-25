@@ -623,6 +623,20 @@ def main():
     check('склейка сумм: отклонённая цепочка не теряет числовые блоки',
           [b['text'] for b in m4] == ['30101810500000000653', '40102810745370000024'],
           repr([b['text'] for b in m4]))
+    m5 = vision_ocr._merge_split_amount_blocks([
+        _blk('7 50', 0.93, 0.732, 0.016, 0.010),
+        _blk('384,05', 0.93, 0.715, 0.016, 0.010)])
+    check('склейка сумм: «7 50» + «384,05» из разных строк не склеиваются',
+          [b['text'] for b in m5] == ['7 50', '384,05'], repr([b['text'] for b in m5]))
+    skew_blocks = []
+    for r, base in enumerate((0.20, 0.25, 0.30, 0.35)):
+        for c in range(4):
+            x = 0.10 + 0.25 * c
+            skew_blocks.append(_blk(f'r{r}c{c}', x, base + 0.03 * (x + 0.04 - 0.5),
+                                    0.08, 0.010))
+    got_slope = vision_ocr._estimate_row_slope(skew_blocks)
+    check('наклон строк (deskew): оценка ~0.03', abs(got_slope - 0.03) <= 0.006,
+          got_slope)
 
     # --- 12. форматы изображений: png/jpg/webp/bmp/tiff/heic/ico, multi-page
     # TIFF и EXIF Orientation=6 (фото с телефона) через подсказку ориентации
