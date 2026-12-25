@@ -31,6 +31,7 @@ import os
 import platform
 import re
 import sys
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 
@@ -420,6 +421,16 @@ def _pdf_page_cgimage_fitz(path, page_index, dpi=DEFAULT_DPI, tmpdir=None):
     return img
 
 
+# Vision (VNImageRequestHandler.performRequests) is NOT safe for concurrent
+# calls from several threads in one process: on macOS 26 four Python threads
+# occasionally deadlock inside Vision's serial com.apple.VN.detectorSyncTasksQueue
+# (all threads stuck in performRequests, 0% CPU; native sample shows two
+# dispatch_sync/semaphore waits cycling in VNCRImageReaderDetector). All
+# Vision reads in this process are serialized; rendering (Quartz) still runs
+# in parallel in the worker threads.
+_VISION_LOCK = threading.Lock()
+
+
 # ------------------------------------------------------------------ OCR ---
 def vision_blocks(cgimage, min_confidence=0.0, languages=None,
                   custom_words=None, auto_detect_language=False, orientation=1):
@@ -445,11 +456,13 @@ def vision_blocks(cgimage, min_confidence=0.0, languages=None,
     req.setUsesLanguageCorrection_(True)
     handler = Vision.VNImageRequestHandler.alloc().initWithCGImage_orientation_options_(
         cgimage, int(orientation), None)
-    ok, err = handler.performRequests_error_([req], None)
-    if not ok:
-        raise RuntimeError(f'Vision OCR failed: {err}')
+    with _VISION_LOCK:
+        ok, err = handler.performRequests_error_([req], None)
+        if not ok:
+            raise RuntimeError(f'Vision OCR failed: {err}')
+        results = list(req.results() or [])
     out = []
-    for obs in (req.results() or []):
+    for obs in results:
         cands = obs.topCandidates_(1)
         if not cands:
             continue

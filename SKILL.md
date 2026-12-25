@@ -2,7 +2,7 @@
 name: apple-vision-pdf-ocr
 display-name: Apple Vision PDF OCR
 description: OCR сканов PDF и картинок через Apple Vision (macOS).
-version: "1.8.2"
+version: "1.8.3"
 author: ivan
 license: MIT
 platforms: [macos]
@@ -258,6 +258,25 @@ indices must be integers, not 'str'`, `reading_order(blocks).split(...)` →
 - **Vision инициализируется лениво**: первый параллельный батч в нескольких потоках
   даёт часть пустых страниц. Перед пулом потоков `ocr_pdf_pages()` делает один
   дешёвый прогрев (72 dpi) на текущем потоке — не убирайте его.
+- **Vision `performRequests` не потокобезопасен**: параллельные вызовы из 4 потоков
+  одного процесса на macOS 26 иногда **намертво зависают** внутри Vision — все потоки
+  стоят в `performRequests` (0 % CPU), а нативный `sample` показывает циклическое
+  ожидание на `com.apple.VN.detectorSyncTasksQueue` / `VNControlledCapacityTasksQueue`
+  (`dispatchSyncByPreservingQueueCapacity` → `VNCRImageReaderDetector` →
+  `dispatch_semaphore_wait`). Поэтому вызовы Vision сериализованы глобальным
+  `_VISION_LOCK`; рендер Quartz в пуле потоков остаётся параллельным (4 потока
+  ~1,4× быстрее одного на 12 сканах).
+- **Но и один процесс не всегда спасает**: если один процесс уже
+  инициализировал Vision и просто живёт (даже ничего не делает), а второй
+  процесс в это время вызывает Vision, второй иногда намертво встаёт в тот же
+  дедлок (`VNCRImageReaderDetector` → `dispatch_semaphore_wait`). Воспроизведено:
+  спящий процесс после одного OCR + 14-й запуск CLI `vision_ocr.py` завис.
+  Поэтому: не запускать OCR **параллельно из нескольких процессов**; зависший
+  процесс убивать (`pkill -9 -f vision_ocr.py`) — пока он жив, следующие вызовы
+  Vision могут тоже вешаться. `selftest.py` спавнит CLI-подпроцессы уже после
+  того, как сам вызвал Vision, поэтому редкий зависание там — этот самый
+  кросс-процессный случай; при зависании убить дочерний `vision_ocr.py` и
+  повторить прогон.
 - `CGPDFDocumentGetPage(doc, n)` — **нумерация страниц с 1** (n = номер страницы).
 - `CGContextScaleCTM` + `CGContextTranslateCTM` перед `CGContextDrawPDFPage`; фон —
   белый `CGContextSetRGBFillColor` + `CGContextFillRect`.
