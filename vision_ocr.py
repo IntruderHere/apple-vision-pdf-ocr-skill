@@ -34,11 +34,12 @@ import platform
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 
-__version__ = '1.9.9'
+__version__ = '1.10.0'
 
 import fitz
 
@@ -962,8 +963,139 @@ def _parse_pages(spec, page_count):
     return {p for p in wanted if 1 <= p <= page_count}
 
 
+@contextmanager
+def _decrypted_pdf(path, password=None):
+    """Yield a readable path for a PDF; decrypts to a temp file if needed."""
+    try:
+        doc = fitz.open(path)
+    except Exception:
+        yield path
+        return
+    tmp = None
+    try:
+        if not doc.needs_pass:
+            yield path
+            return
+        if not password:
+            raise RuntimeError('PDF is encrypted; pass --password or password=')
+        if not doc.authenticate(password):
+            raise RuntimeError('PDF password is incorrect')
+        fd, tmp = tempfile.mkstemp(prefix='avocr_dec_', suffix='.pdf')
+        os.close(fd)
+        doc.save(tmp, encryption=fitz.PDF_ENCRYPT_NONE)
+        yield tmp
+        return
+    finally:
+        doc.close()
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
+_PDF_FONTS = (
+    '/System/Library/Fonts/Supplemental/Arial.ttf',
+    '/Library/Fonts/Arial.ttf',
+    '/System/Library/Fonts/Supplemental/Times New Roman.ttf',
+    '/System/Library/Fonts/Helvetica.ttc',
+)
+
+
+def _pick_pdf_font():
+    for f in _PDF_FONTS:
+        if os.path.exists(f):
+            return f
+    return None
+
+
+def make_searchable_pdf(src_pdf, out_pdf, dpi=DEFAULT_DPI, workers=None,
+                        force_ocr=False, pages=None, languages=None,
+                        custom_words=None, auto_detect_language=False,
+                        password=None, hocr_path=None):
+    """Overlay invisible Vision text on scanned pages; return summary dict.
+
+    Text-layer pages are left untouched (already searchable). Blocks are placed
+    at Vision bboxes with render_mode=3 and an embedded Cyrillic-capable font.
+    """
+    if not _looks_like_pdf(src_pdf):
+        raise ValueError('--searchable-pdf supports PDF input only')
+    font = _pick_pdf_font()
+    if not font:
+        raise RuntimeError('no Cyrillic-capable system font found for PDF overlay')
+    summary = {'file': os.path.abspath(src_pdf), 'output': os.path.abspath(out_pdf),
+               'font': font, 'pages': [], 'inserted_blocks': 0}
+    with _decrypted_pdf(src_pdf, password) as work:
+        pages_data = _ocr_pdf_pages_impl(
+            work, dpi=dpi, workers=workers, force_ocr=force_ocr, pages=pages,
+            languages=languages, custom_words=custom_words,
+            auto_detect_language=auto_detect_language)
+        with fitz.open(work) as doc:
+            hocr_parts = ['<?xml version="1.0" encoding="UTF-8"?>',
+                          '<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" '
+                          '"http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd">',
+                          '<html xmlns="http://www.w3.org/1999/xhtml"><head>'
+                          '<meta http-equiv="Content-Type" content="text/html; charset=UTF-8"/>'
+                          '<title>av-ocr</title></head><body>']
+            for page_no, kind, payload in pages_data:
+                page = doc.load_page(page_no - 1)
+                rec = {'page': page_no, 'kind': kind, 'blocks': 0}
+                if kind == 'blocks':
+                    W, H = page.rect.width, page.rect.height
+                    for b in payload:
+                        text = fix_decimal_commas((b.get('text') or '').strip())
+                        if not text:
+                            continue
+                        x0 = max(0.0, float(b.get('x', 0))) * W
+                        y0 = max(0.0, float(b.get('y', 0))) * H
+                        w = max(0.0, float(b.get('w', 0))) * W
+                        h = max(0.0, float(b.get('h', 0))) * H
+                        x1 = min(W, x0 + w)
+                        ytop = max(0.0, H - (y0 + h))
+                        ybot = min(H, H - y0)
+                        rect = fitz.Rect(max(0.0, x0), ytop, max(x0 + 1.0, x1), max(ytop + 1.0, ybot))
+                        fs = max(4.0, min(24.0, max(1.0, rect.height) * 0.75))
+                        try:
+                            rc = page.insert_textbox(
+                                rect, text, fontsize=fs, fontname='ocrfont',
+                                fontfile=font, render_mode=3, overlay=True, align=0)
+                        except Exception:
+                            rc = -1
+                        if rc is not None and rc < 0:
+                            try:
+                                page.insert_text((rect.x0, rect.y1), text, fontsize=fs,
+                                                 fontname='ocrfont', fontfile=font,
+                                                 render_mode=3, overlay=True)
+                            except Exception:
+                                pass
+                        rec['blocks'] += 1
+                        summary['inserted_blocks'] += 1
+                        if hocr_path:
+                            hocr_parts.append(
+                                f'<span class="ocrx_word" title="bbox {int(rect.x0)} {int(rect.y0)} '
+                                f'{int(rect.x1)} {int(rect.y1)}; x_wconf {int(round(100*float(b.get("confidence", 0))))}">'
+                                f'{text}</span> ')
+                elif kind == 'text':
+                    # already has a real text layer
+                    pass
+                elif kind == 'error':
+                    rec['error'] = str(payload)
+                summary['pages'].append(rec)
+                if hocr_path:
+                    hocr_parts.append('</p>')
+            out_dir = os.path.dirname(os.path.abspath(out_pdf))
+            if out_dir:
+                os.makedirs(out_dir, exist_ok=True)
+            doc.save(out_pdf, garbage=3, deflate=True)
+            if hocr_path:
+                hocr_parts.append('</body></html>')
+                with open(hocr_path, 'w', encoding='utf-8') as fh:
+                    fh.write('\n'.join(hocr_parts))
+    return summary
+
+
 @_scoped
-def ocr_pdf_pages(path, dpi=DEFAULT_DPI, workers=None, progress=None,
+def _ocr_pdf_pages_impl(path, dpi=DEFAULT_DPI, workers=None, progress=None,
                   force_ocr=False, pages=None, languages=None,
                   custom_words=None, auto_detect_language=False):
     """Per-page OCR result of a PDF.
@@ -1063,15 +1195,30 @@ def ocr_pdf_pages(path, dpi=DEFAULT_DPI, workers=None, progress=None,
             for page_no in sorted(results)]
 
 
+
+def ocr_pdf_pages(path, dpi=DEFAULT_DPI, workers=None, progress=None,
+                  force_ocr=False, pages=None, languages=None,
+                  custom_words=None, auto_detect_language=False,
+                  password=None):
+    """Public per-page OCR entry point; decrypts password-protected PDFs."""
+    with _decrypted_pdf(path, password) as work:
+        return _ocr_pdf_pages_impl(
+            work, dpi=dpi, workers=workers, progress=progress,
+            force_ocr=force_ocr, pages=pages, languages=languages,
+            custom_words=custom_words,
+            auto_detect_language=auto_detect_language)
+
+
 def ocr_pdf(path, dpi=DEFAULT_DPI, workers=None, progress=None, force_ocr=False,
             pages=None, languages=None, custom_words=None,
-            auto_detect_language=False):
+            auto_detect_language=False, password=None):
     """Return full text of a PDF: text layer where trustworthy, OCR elsewhere."""
     out = []
     for page_no, kind, payload in ocr_pdf_pages(
             path, dpi=dpi, workers=workers, progress=progress,
             force_ocr=force_ocr, pages=pages, languages=languages,
-            custom_words=custom_words, auto_detect_language=auto_detect_language):
+            custom_words=custom_words, auto_detect_language=auto_detect_language,
+            password=password):
         body = '\n'.join(reading_order(payload)) if kind == 'blocks' else payload
         body = fix_decimal_commas(body)
         out.append(f'--- page {page_no} ---\n{body}')
@@ -1304,6 +1451,98 @@ def _child_command(args, path):
     return cmd
 
 
+def _main_pages(args):
+    """Per-page isolation: each PDF page runs in its own child with --page-timeout.
+
+    A hung Vision page is killed and reported as an error page while the rest
+    of the document still completes. Images fall back to one child.
+    """
+    payload = []
+    exit_code = 0
+    env = dict(os.environ, VISION_OCR_CHILD='1')
+    if getattr(args, 'password', None):
+        env['VISION_OCR_PASSWORD'] = args.password
+    for path in args.files:
+        if len(args.files) > 1 and not args.json:
+            print(f'=== FILE: {path} ===')
+        if not _looks_like_pdf(path):
+            jobs = [None]
+        else:
+            with _decrypted_pdf(path, args.password) as work:
+                with fitz.open(work) as doc:
+                    total = doc.page_count
+            jobs = sorted(_parse_pages(args.pages, total)) if args.pages else list(range(1, total + 1))
+        pages_all = []
+        text_all = []
+        file_error = None
+        for page_no in jobs:
+            child_args = argparse.Namespace(**vars(args))
+            child_args.files = [path]
+            child_args.pages = str(page_no) if page_no is not None else args.pages
+            child_args.timeout = 0
+            child_args.page_timeout = 0
+            child_args.searchable_pdf = None
+            child_args.hocr = None
+            accepted = False
+            stdout = ''
+            for attempt in (1, 2):
+                try:
+                    proc = subprocess.run(_child_command(child_args, path),
+                                          capture_output=True, text=True,
+                                          timeout=args.page_timeout, env=env)
+                except subprocess.TimeoutExpired:
+                    print(f'warning: {path} p{page_no}: OCR timed out after '
+                          f'{args.page_timeout:g}s (attempt {attempt}/2)', file=sys.stderr)
+                    continue
+                if proc.stderr:
+                    sys.stderr.write(proc.stderr)
+                stdout = proc.stdout
+                if proc.returncode == 0:
+                    accepted = True
+                    break
+                if proc.returncode > 0:
+                    accepted = True
+                    exit_code = 1
+                    break
+            if not accepted:
+                exit_code = 1
+                msg = f'[OCR ERROR p{page_no}: timed out after {args.page_timeout:g}s]'
+                if args.json:
+                    pages_all.append({'page': page_no, 'error': msg})
+                else:
+                    text_all.append(f'--- page {page_no} ---\n{msg}')
+                continue
+            if args.json:
+                try:
+                    chunk = json.loads(stdout)
+                    for item in chunk:
+                        if item.get('error') and not pages_all:
+                            file_error = item['error']
+                        pages_all.extend(item.get('pages') or [])
+                        if any('error' in pg for pg in item.get('pages') or []):
+                            exit_code = max(exit_code, 1)
+                except Exception as exc:             # noqa: BLE001
+                    exit_code = 1
+                    pages_all.append({'page': page_no, 'error': f'invalid child JSON: {exc}'})
+            else:
+                text_all.append(stdout.rstrip('\n'))
+        if args.json:
+            item = {'schema_version': '1.0', 'file': path}
+            if file_error:
+                item['error'] = file_error
+            else:
+                item['pages'] = pages_all
+            payload.append(item)
+        else:
+            body = '\n\n'.join(x for x in text_all if x is not None)
+            if body:
+                print(body)
+                print()
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    sys.exit(exit_code)
+
+
 def _main_isolated(args):
     """Run each file in a child process with a hard timeout (Vision can hang).
 
@@ -1314,6 +1553,8 @@ def _main_isolated(args):
     payload = []
     exit_code = 0
     env = dict(os.environ, VISION_OCR_CHILD='1')
+    if getattr(args, 'password', None):
+        env['VISION_OCR_PASSWORD'] = args.password
     for path in args.files:
         if len(args.files) > 1 and not args.json:
             print(f'=== FILE: {path} ===')
@@ -1348,7 +1589,7 @@ def _main_isolated(args):
             print(msg, file=sys.stderr)
             exit_code = 1
             if args.json:
-                payload.append({'file': path, 'error': msg})
+                payload.append({'schema_version': '1.0', 'file': path, 'error': msg})
             continue
         if args.json:
             try:
@@ -1396,11 +1637,19 @@ def main():
     ap.add_argument('--auto-lang', action='store_true',
                     help='let Vision detect the page language itself')
     ap.add_argument('--normalize', action='store_true',
-                    help='clean numeric artifacts in text output (746 703.08 → 746 703,08, №)')
+                    help='additionally clean NBSP, №/Nº and ООО-prefix (decimal commas are already default)')
     ap.add_argument('--raw', action='store_true',
-                    help='keep Vision block order instead of reading order (text output only)')
+                    help='disable reading order and text fixes (raw Vision blocks/text)')
     ap.add_argument('--json', action='store_true',
                     help='emit JSON: per-page text or blocks with bboxes')
+    ap.add_argument('--password', default=os.environ.get('VISION_OCR_PASSWORD'),
+                    help='password for encrypted PDFs (prefer the VISION_OCR_PASSWORD env var)')
+    ap.add_argument('--searchable-pdf', metavar='OUT.pdf',
+                    help='write a searchable PDF with invisible Vision text and exit')
+    ap.add_argument('--hocr', metavar='OUT.hocr',
+                    help='with --searchable-pdf: also write hOCR HTML')
+    ap.add_argument('--page-timeout', type=_nonnegative_float, default=0.0,
+                    help='per-page watchdog for PDFs (seconds; 0=off): each page runs in its own child, hung page is isolated')
     ap.add_argument('--timeout', type=_nonnegative_float, default=180.0,
                     help='per-file watchdog timeout in seconds (default 180; 0 disables); '
                          'a hung Vision worker is killed and retried once')
@@ -1409,6 +1658,33 @@ def main():
     args = ap.parse_args()
     words = [w.strip() for w in (args.custom_words or '').split(',') if w.strip()]
     vkw = dict(custom_words=words or None, auto_detect_language=args.auto_lang)
+    if args.hocr and not args.searchable_pdf:
+        ap.error('--hocr requires --searchable-pdf OUT.pdf')
+    if args.searchable_pdf:
+        if len(args.files) != 1:
+            ap.error('--searchable-pdf requires exactly one PDF input')
+        try:
+            res = make_searchable_pdf(
+                args.files[0], args.searchable_pdf, dpi=args.dpi,
+                workers=args.workers, force_ocr=args.force_ocr, pages=args.pages,
+                languages=None, custom_words=words or None,
+                auto_detect_language=args.auto_lang, password=args.password,
+                hocr_path=args.hocr)
+        except Exception as exc:  # noqa: BLE001
+            msg = f'ERROR {args.files[0]}: {exc}'
+            print(msg, file=sys.stderr)
+            if args.json:
+                print(json.dumps([{'schema_version': '1.0', 'file': args.files[0],
+                                   'error': str(exc)}], ensure_ascii=False, indent=2))
+            sys.exit(1)
+        if args.json:
+            print(json.dumps([{'schema_version': '1.0', 'file': res['file'],
+                               'searchable_pdf': res}], ensure_ascii=False, indent=2))
+        else:
+            print(res['output'])
+        if args.hocr:
+            print(res.get('hocr', args.hocr), file=sys.stderr)
+        sys.exit(0)
 
     if platform.system() != 'Darwin':
         sys.exit('Apple Vision is available on macOS only.')
@@ -1418,6 +1694,8 @@ def main():
         print('note: --normalize/--raw apply to text output only; '
               'ignored with --json (use the CLI text mode or normalize blocks yourself)',
               file=sys.stderr)
+    if args.page_timeout > 0 and os.environ.get('VISION_OCR_CHILD') != '1':
+        _main_pages(args)
     if args.timeout > 0 and os.environ.get('VISION_OCR_CHILD') != '1':
         _main_isolated(args)
 
@@ -1429,7 +1707,7 @@ def main():
             if is_pdf:
                 pages = ocr_pdf_pages(f, dpi=args.dpi, workers=args.workers,
                                       force_ocr=args.force_ocr, pages=args.pages,
-                                      **vkw)
+                                      password=args.password, **vkw)
                 rendered = []
                 for page_no, kind, body in pages:
                     if kind == 'blocks':
@@ -1456,7 +1734,7 @@ def main():
                             text = body
                         rendered.append(f'--- page {page_no} ---\n{text}')
                 if args.json:
-                    payload.append({'file': f, 'pages': rendered})
+                    payload.append({'schema_version': '1.0', 'file': f, 'pages': rendered})
                 else:
                     if len(args.files) > 1:
                         print(f'=== FILE: {f} ===')
@@ -1466,7 +1744,7 @@ def main():
                 n_frames = image_frame_count(f)
                 all_blocks = image_blocks_batch(f, pages=args.pages, **vkw)
                 if args.json:
-                    payload.append({'file': f, 'pages': [
+                    payload.append({'schema_version': '1.0', 'file': f, 'pages': [
                         {'page': idx, 'blocks': blocks}
                         for idx, blocks in all_blocks]})
                 else:
@@ -1489,7 +1767,7 @@ def main():
             print(message, file=sys.stderr)
             errors.append(message)
             if args.json:
-                payload.append({'file': f, 'error': str(e)})
+                payload.append({'schema_version': '1.0', 'file': f, 'error': str(e)})
 
     if args.json:
         print(json.dumps(payload, ensure_ascii=False, indent=2))

@@ -180,6 +180,73 @@ def run_cli_checks(paths, outdir):
         check('CLI --json разбирается', False, f'{e}: {js.stdout[:120]}')
     else:
         check('CLI --json разбирается', has_blocks)
+        check('CLI --json: schema_version=1.0', data[0].get('schema_version') == '1.0',
+              str(data[0].get('schema_version')))
+        schema_path = os.path.join(_SKILL_DIR, 'schemas', 'ocr-output.schema.json')
+        try:
+            import jsonschema
+            schema = json.load(open(schema_path, encoding='utf-8'))
+            jsonschema.validate(data, schema)
+            check('CLI --json: валиден по JSON Schema', True)
+        except ImportError:
+            check('CLI --json: JSON Schema файл есть', os.path.exists(schema_path))
+        except Exception as exc:                 # noqa: BLE001
+            check('CLI --json: валиден по JSON Schema', False, str(exc)[:160])
+
+    # --- encrypted PDFs + password, searchable PDF + hOCR
+    cli = os.path.join(_SKILL_DIR, 'vision_ocr.py')
+    enc = os.path.join(outdir, 'encrypted.pdf')
+    with fitz.open(paths['scan_pdf']) as _src:
+        _src.save(enc, encryption=fitz.PDF_ENCRYPT_AES_256,
+                  owner_pw='owner-secret', user_pw='user-secret')
+    e_no = subprocess.run([sys.executable, cli, enc, '--timeout', '30', '--json'],
+                          capture_output=True, text=True, timeout=90)
+    try:
+        e_no_j = json.loads(e_no.stdout)
+        e_no_err = e_no_j[0].get('error', '')
+    except Exception:                            # noqa: BLE001
+        e_no_err = ''
+    check('encrypted PDF без пароля: понятная ошибка и JSON',
+          e_no.returncode == 1 and 'encrypted' in e_no_err.lower(),
+          f'rc={e_no.returncode} {e_no_err[:100]}')
+    e_ok = subprocess.run([sys.executable, cli, enc, '--password', 'user-secret',
+                           '--timeout', '30', '--json'],
+                          capture_output=True, text=True, timeout=120)
+    try:
+        e_ok_j = json.loads(e_ok.stdout)
+        e_text = ' '.join(b.get('text', '') for pg in e_ok_j[0].get('pages', [])
+                          for b in pg.get('blocks', []))
+    except Exception:                            # noqa: BLE001
+        e_ok_j, e_text = None, ''
+    check('encrypted PDF с --password: текст распознан',
+          e_ok.returncode == 0 and 'Всего к оплате' in e_text,
+          f'rc={e_ok.returncode} text={e_text[:120]!r}')
+    e_bad = subprocess.run([sys.executable, cli, enc, '--password', 'wrong',
+                            '--timeout', '30', '--json'],
+                           capture_output=True, text=True, timeout=90)
+    check('encrypted PDF с неверным паролем: ошибка 1',
+          e_bad.returncode == 1 and 'incorrect' in (e_bad.stdout + e_bad.stderr).lower(),
+          (e_bad.stdout + e_bad.stderr)[:120])
+
+    srch = os.path.join(outdir, 'searchable.pdf')
+    hocr = os.path.join(outdir, 'searchable.hocr')
+    sr = subprocess.run([sys.executable, cli, paths['scan_pdf'],
+                         '--searchable-pdf', srch, '--hocr', hocr, '--timeout', '0', '--json'],
+                        capture_output=True, text=True, timeout=180)
+    try:
+        sr_j = json.loads(sr.stdout)
+        sr_ok = sr.returncode == 0 and sr_j[0].get('searchable_pdf', {}).get('inserted_blocks', 0) > 0
+    except Exception:                            # noqa: BLE001
+        sr_j, sr_ok = None, False
+    sr_text = ''
+    if os.path.exists(srch):
+        with fitz.open(srch) as _sd:
+            sr_text = ' '.join(p.get_text('text') for p in _sd).replace('\u00a0', ' ')
+    check('searchable PDF: файл создан, текст извлекается, hOCR есть',
+          sr_ok and 'Всего к оплате' in sr_text and os.path.exists(hocr)
+          and 'ocrx_word' in open(hocr, encoding='utf-8').read(),
+          f'rc={sr.returncode} pdf={os.path.exists(srch)} text={sr_text[:100]!r} '
+          f'err={(sr.stderr or "")[-120:]}')
 
     # --- 8. CLI: батч не обрывается, ошибки видны, расширение не решает
     import shutil as _shutil
@@ -203,7 +270,7 @@ def run_cli_checks(paths, outdir):
     ver = subprocess.run([sys.executable, cli, '--version'],
                          capture_output=True, text=True, timeout=30)
     check('CLI: --version печатает версию', ver.returncode == 0
-          and '1.9.9' in ver.stdout and 'Traceback' not in ver.stderr,
+          and '1.10.0' in ver.stdout and 'Traceback' not in ver.stderr,
           (ver.stdout or ver.stderr).strip())
     tiny = subprocess.run([sys.executable, cli, paths['scan_pdf'],
                            '--timeout', '0.001', '--json'],
@@ -218,6 +285,27 @@ def run_cli_checks(paths, outdir):
     check('CLI: PNG с именем .pdf распознаётся как картинка',
           fake.returncode == 0 and 'Всего к оплате' in fake.stdout,
           (fake.stdout or fake.stderr).strip()[:100])
+    pg = subprocess.run([sys.executable, cli, paths['scan_pdf'],
+                         '--page-timeout', '30', '--json'],
+                        capture_output=True, text=True, timeout=90)
+    try:
+        pg_j = json.loads(pg.stdout)
+        pg_txt = ' '.join(b.get('text', '') for page in pg_j[0].get('pages', [])
+                          for b in page.get('blocks', []))
+    except Exception:                            # noqa: BLE001
+        pg_j, pg_txt = None, ''
+    check('CLI: --page-timeout 30 отрабатывает страницу', pg.returncode == 0
+          and 'Всего к оплате' in pg_txt, f'rc={pg.returncode} text={pg_txt[:80]!r}')
+    pg_fail = subprocess.run([sys.executable, cli, paths['scan_pdf'],
+                              '--page-timeout', '0.001', '--json'],
+                             capture_output=True, text=True, timeout=60)
+    try:
+        pg_fail_j = json.loads(pg_fail.stdout)
+        pg_err = any('timed out' in str(pg.get('error', '')) for pg in pg_fail_j[0].get('pages', []))
+    except Exception:                            # noqa: BLE001
+        pg_err = False
+    check('CLI: --page-timeout 0.001 → ошибка страницы в JSON', pg_fail.returncode == 1 and pg_err,
+          f'rc={pg_fail.returncode} out={pg_fail.stdout[:120]!r}')
 
     # повреждённый (обрезанный) PDF: должен дать ошибку и валидный JSON
     trunc = os.path.join(outdir, 'trunc.pdf')
@@ -374,6 +462,49 @@ def run_cli_checks(paths, outdir):
               f"stderr={tv.stderr.strip()[-80:]}")
         check('vision_tables: поле text — строка (единый контракт движков)',
               isinstance(vdata.get('text'), str), type(vdata.get('text')).__name__)
+
+        # экспорт CSV/XLSX и арифметическая проверка
+        import openpyxl
+        xlsx_path = os.path.join(outdir, 'matrix_tables.xlsx')
+        csv_path = os.path.join(outdir, 'matrix_tables.csv')
+        ex = subprocess.run([sys.executable, os.path.join(_HERE, 'vision_tables.py'),
+                             os.path.join(outdir, 'matrix.pdf'), '--page', '1',
+                             '--xlsx', xlsx_path, '--csv', csv_path,
+                             '--check-arithmetic', '--json'],
+                            capture_output=True, text=True, timeout=300)
+        try:
+            exd = json.loads(ex.stdout)
+        except Exception:                         # noqa: BLE001
+            exd = {}
+        check('vision_tables: XLSX/CSV экспорт и блок arithmetic',
+              ex.returncode == 0 and os.path.exists(xlsx_path) and os.path.exists(csv_path)
+              and 'arithmetic' in exd and 'ok' in exd['arithmetic'],
+              f'rc={ex.returncode} err={(ex.stderr or "")[-120:]}')
+        try:
+            wb = openpyxl.load_workbook(xlsx_path)
+            xok = len(wb.sheetnames) >= 1 and wb[wb.sheetnames[0]].max_row >= 3
+        except Exception:                         # noqa: BLE001
+            xok = False
+        check('vision_tables: XLSX читается, строки на месте', xok)
+
+        import check_arithmetic
+        good_txt = 'Итого 511 730,59\nСумма НДС 22% 112 580,73\nВсего с учетом НДС 624 311,32'
+        bad_txt = 'Итого 511 730,59\nСумма НДС 22% 100 000,00\nВсего с учетом НДС 611 730,59'
+        check('check_arithmetic: НДС/итог верно — ok', check_arithmetic.check_text(good_txt)['ok'])
+        check('check_arithmetic: неверный НДС — расхождение',
+              not check_arithmetic.check_text(bad_txt)['ok'])
+        bad_tab = [{'rows': [[{'text': 'A'}, {'text': '10,00'}],
+                             [{'text': 'B'}, {'text': '20,00'}],
+                             [{'text': 'ИТОГО'}, {'text': '35,00'}]]}]
+        check('check_arithmetic: сумма строк != Итого — расхождение',
+              not check_arithmetic.check_tables(bad_tab)['ok'])
+
+        import eval_tables
+        ev = eval_tables.evaluate([[['a', 'b'], ['c', 'd']]],
+                                  [[['a', 'b'], ['c', 'x']]])
+        check('eval_tables: row/cell F1 считаются',
+              abs(ev['rows']['f1'] - 0.5) < 1e-6 and abs(ev['cells']['f1'] - 0.75) < 1e-6,
+              str(ev))
 
 
 def main():

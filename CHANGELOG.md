@@ -1,5 +1,18 @@
 # Changelog
 
+## v1.10.0 — 2026-12-25
+
+- Structured output: `--searchable-pdf OUT.pdf` (invisible Vision text overlay, hOCR via `--hocr`);
+  stable `--json` contract with `schema_version: "1.0"` and `schemas/ocr-output.schema.json`;
+  `vision_tables.py --csv/--xlsx` exports (multi-page `--pages`, merged cell ranges).
+- Table arithmetic: `scripts/check_arithmetic.py` (also `vision_tables.py --check-arithmetic`)
+  checks row sums against Итого/Всего and VAT/base/total; `scripts/eval_tables.py` computes
+  row/cell precision/recall/F1.
+- Reliability: encrypted PDFs via `--password` / `VISION_OCR_PASSWORD`; `--page-timeout SEC`
+  isolates hung pages in per-page child processes; tests for encrypted/wrong password,
+  searchable PDF/hOCR, JSON schema, table exports/arithmetic, eval_tables; CI matrix
+  macOS 14/15/latest; 97 selftest checks PASS.
+
 ## v1.9.9 — 2026-12-25
 
 - Decimal commas by default in text output: `fix_decimal_commas` is applied in

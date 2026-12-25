@@ -1,7 +1,7 @@
 # AV OCR — a skill for agents (macOS only)
 
 A skill that teaches an AI agent to extract text from scanned PDFs, images and video frames with Apple Vision,
-plus a standalone script (`vision_ocr.py`) you can call directly. Current version: **v1.9.9** (see `CHANGELOG.md`).
+plus a standalone script (`vision_ocr.py`) you can call directly. Current version: **v1.10.0** (see `CHANGELOG.md`).
 It works with any agent that can read `SKILL.md`
 and run shell commands; the only hard requirement is macOS.
 
@@ -72,6 +72,17 @@ joined by a tab.
 - **Structured tables** — `scripts/vision_tables.py` calls the Swift-only `RecognizeDocumentsRequest`
   (macOS 26+) and returns the real grid: rows, columns, merged cells with `rowRange`/`columnRange`;
   falls back to `table_columns.py` when Swift or the API is unavailable (`--engine swift|columns`).
+- **Structured output** — `--searchable-pdf OUT.pdf` overlays invisible Vision text
+  (Arial/Helvetica, render mode 3) on scanned pages, leaving existing text layers untouched;
+  `--hocr OUT.hocr` also writes word-level hOCR. `vision_tables.py --csv/--xlsx` exports tables
+  (one sheet per page/table, merged cells honored); `schemas/ocr-output.schema.json` fixes the
+  `--json` contract (`schema_version: "1.0"`).
+- **Table arithmetic** — `scripts/check_arithmetic.py` (also `vision_tables.py --check-arithmetic`)
+  validates row sums against Итого/Всего rows and VAT/base/total lines, returning JSON mismatches;
+  `scripts/eval_tables.py` computes row/cell precision/recall/F1 against ground truth.
+- **Encrypted PDFs & per-page watchdog** — `--password` / `VISION_OCR_PASSWORD` decrypts protected
+  PDFs to a temp file; `--page-timeout SEC` runs each PDF page in its own child so a hung page is
+  isolated as an error page while the rest of the document finishes.
 - **Accuracy eval** — `scripts/eval_accuracy.py` measures CER and number exact-match across dpi on generated
   fixtures; `--manifest real.json` runs your own scanned PDFs against reference text.
 - **CLI** — `--pages 1-5,9` (PDF pages and image frames), `--force-ocr`, `--json` (per-page text, or blocks with bboxes and confidence),
@@ -91,7 +102,7 @@ joined by a tab.
 - macOS (Apple Vision is a system framework; nothing else can run it)
 - Python 3.9+ with the pyobjc frameworks `Vision` and `Quartz`
 - PyMuPDF; Pillow only as a fallback for unusual image formats
-- Optional: numpy + Pillow for scan-skew measurement in `table_columns.py`
+- Optional: numpy + Pillow for scan-skew measurement in `table_columns.py`; openpyxl for XLSX export
 - Optional: Swift toolchain (Xcode Command Line Tools) for structured tables (`vision_tables.py`)
 
 ```bash
@@ -160,6 +171,17 @@ python3 scripts/table_columns.py report.pdf --page 3 --try-all
 python3 scripts/table_columns.py report.pdf --page 3 --json
 ```
 
+Searchable PDF, hOCR, table export and arithmetic checks:
+
+```bash
+python3 vision_ocr.py scan.pdf --searchable-pdf scan_searchable.pdf --hocr scan.hocr
+python3 vision_ocr.py secret.pdf --password "..."                # or VISION_OCR_PASSWORD=...
+python3 vision_ocr.py big.pdf --page-timeout 60                 # isolate a hung page
+python3 scripts/vision_tables.py report.pdf --pages 1-3 --xlsx tables.xlsx --csv tables.csv --check-arithmetic
+python3 scripts/check_arithmetic.py --text ocr.txt --json
+python3 scripts/eval_tables.py --extracted-json tables.json --truth expected.json
+```
+
 Re-read a garbled line at high resolution:
 
 ```python
@@ -191,8 +213,11 @@ python3 scripts/selftest.py --keep  # keep the generated fixtures and print thei
 | `scripts/video_frames.swift` | Swift AVAssetImageGenerator helper (compiled to cache on first use) |
 | `scripts/vision_tables.swift` | The Swift helper (compiled to `~/.cache/av-ocr/vision_tables_bin` on first use) |
 | `scripts/eval_accuracy.py` | Accuracy harness: CER and number exact-match by dpi on fixtures or real scans (`--manifest`) |
+| `scripts/check_arithmetic.py` | Row-sum and VAT/base/total arithmetic checks; JSON mismatches |
+| `scripts/eval_tables.py` | Row/cell precision/recall/F1 for extracted tables vs ground truth |
+| `schemas/ocr-output.schema.json` | JSON Schema for `vision_ocr.py --json` (`schema_version: "1.0"`); docs in `references/json-schema.md` |
 | `scripts/make_test_scan.py` | Writes the three base fixtures (text PDF, PNG, scan PDF) |
-| `scripts/selftest.py` | Full self-test on generated fixtures (81 checks, watchdog-wrapped) |
+| `scripts/selftest.py` | Full self-test on generated fixtures (97 checks, watchdog-wrapped) |
 | `requirements.txt`, `pyproject.toml` | Pinned runtime dependencies and ruff/mypy config |
 | `CHANGELOG.md`, `.github/workflows/ci.yml` | Version history and CI (py_compile + ruff + mypy + selftest) |
 | `references/upd.md` | Universal transfer document (УПД): key fields, totals line, how to verify sums |
@@ -214,7 +239,7 @@ python3 scripts/selftest.py --keep  # keep the generated fixtures and print thei
 
 ## Русский
 
-Текущая версия: **v1.9.9** (см. `CHANGELOG.md`).
+Текущая версия: **v1.10.0** (см. `CHANGELOG.md`).
 
 ### Что делает
 
@@ -281,6 +306,17 @@ python3 scripts/selftest.py --keep  # keep the generated fixtures and print thei
 - **Структурные таблицы** — `scripts/vision_tables.py` вызывает Swift-API `RecognizeDocumentsRequest`
   (macOS 26+) и возвращает настоящую сетку: строки, столбцы, объединённые ячейки (`rowRange`/`columnRange`);
   без Swift или пустом результате автоматически откатывается на `table_columns.py` (`--engine swift|columns`).
+- **Структурированный вывод** — `--searchable-pdf OUT.pdf` накладывает невидимый текст Vision
+  (Arial/Helvetica, render mode 3) на сканы, не трогая страницы с текстовым слоем; `--hocr OUT.hocr`
+  пишет hOCR. `vision_tables.py --csv/--xlsx` экспортирует таблицы (лист на таблицу, объединённые
+  ячейки учитываются), `schemas/ocr-output.schema.json` фиксирует контракт `--json`
+  (`schema_version: "1.0"`).
+- **Арифметика таблиц** — `scripts/check_arithmetic.py` (и `vision_tables.py --check-arithmetic`)
+  сверяет суммы строк с Итого/Всего и связку база/НДС/итог, отдаёт JSON расхождений;
+  `scripts/eval_tables.py` считает precision/recall/F1 по строкам и ячейкам.
+- **Зашифрованные PDF и страничный watchdog** — `--password` / `VISION_OCR_PASSWORD` расшифровывает
+  защищённый PDF во временный файл; `--page-timeout SEC` запускает каждую страницу в отдельном
+  процессе, зависшая страница помечается ошибкой, остальные продолжают обрабатываться.
 - **Метрика точности** — `scripts/eval_accuracy.py` считает CER и точность чисел по dpi на синтетических
   образцах; `--manifest real.json` прогоняет ваши сканы против эталонного текста.
 - **CLI** — `--pages 1-5,9` (страницы PDF и кадры изображений), `--force-ocr`, `--json` (текст по страницам либо блоки с bbox и confidence),
@@ -299,7 +335,7 @@ python3 scripts/selftest.py --keep  # keep the generated fixtures and print thei
 - macOS (Apple Vision — системный фреймворк, вне macOS работать не будет)
 - Python 3.9+ с pyobjc-фреймворками `Vision` и `Quartz`
 - PyMuPDF; Pillow — только как fallback для редких форматов картинок
-- Опционально: numpy + Pillow для измерения наклона в `table_columns.py`
+- Опционально: numpy + Pillow для измерения наклона в `table_columns.py`; openpyxl для экспорта XLSX
 - Опционально: Swift (Xcode Command Line Tools) для структурных таблиц (`vision_tables.py`)
 
 ```bash
@@ -368,6 +404,17 @@ python3 scripts/table_columns.py report.pdf --page 3 --try-all
 python3 scripts/table_columns.py report.pdf --page 3 --json
 ```
 
+Searchable PDF, hOCR, экспорт таблиц и арифметика:
+
+```bash
+python3 vision_ocr.py scan.pdf --searchable-pdf scan_searchable.pdf --hocr scan.hocr
+python3 vision_ocr.py secret.pdf --password "..."                # или VISION_OCR_PASSWORD=...
+python3 vision_ocr.py big.pdf --page-timeout 60                 # изолировать зависшую страницу
+python3 scripts/vision_tables.py report.pdf --pages 1-3 --xlsx tables.xlsx --csv tables.csv --check-arithmetic
+python3 scripts/check_arithmetic.py --text ocr.txt --json
+python3 scripts/eval_tables.py --extracted-json tables.json --truth expected.json
+```
+
 Перечитать неразборчивую строку в высоком разрешении:
 
 ```python
@@ -400,7 +447,10 @@ python3 scripts/selftest.py --keep  # оставить сгенерирован�
 | `scripts/vision_tables.swift` | Swift-обёртка (компилируется в `~/.cache/av-ocr/vision_tables_bin` при первом вызове) |
 | `scripts/eval_accuracy.py` | Метрика качества: CER и точность чисел по dpi на образцах или реальных сканах (`--manifest`) |
 | `scripts/make_test_scan.py` | Пишет три базовых образца (текстовый PDF, PNG, PDF-скан) |
-| `scripts/selftest.py` | Полная самопроверка на сгенерированных образцах (81 проверка, с watchdog) |
+| `scripts/selftest.py` | Полная самопроверка на сгенерированных образцах (97 проверок, с watchdog) |
+| `scripts/check_arithmetic.py` | Проверка сумм строк и связки база/НДС/итог; JSON расхождений |
+| `scripts/eval_tables.py` | Precision/recall/F1 по строкам и ячейкам таблиц против эталона |
+| `schemas/ocr-output.schema.json` | JSON Schema для `vision_ocr.py --json` (`schema_version: "1.0"`); описание — `references/json-schema.md` |
 | `requirements.txt`, `pyproject.toml` | Зафиксированные зависимости и конфиг ruff/mypy |
 | `CHANGELOG.md`, `.github/workflows/ci.yml` | История версий и CI (py_compile + ruff + mypy + selftest) |
 | `references/upd.md` | УПД: ключевые поля, строка итогов, как проверять суммы |

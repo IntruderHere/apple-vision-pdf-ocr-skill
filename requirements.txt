@@ -5,3 +5,5 @@ PyMuPDF>=1.24.0
 Pillow>=10.0.0
 # Optional: scan-skew measurement in scripts/table_columns.py
 numpy>=1.24.0
+# XLSX table export (vision_tables.py --xlsx)
+openpyxl>=3.0
