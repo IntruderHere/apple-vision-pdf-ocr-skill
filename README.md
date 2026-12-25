@@ -59,6 +59,10 @@ joined by a tab.
 - **CLI** — `--pages 1-5,9` (PDF pages and image frames), `--force-ocr`, `--json` (per-page text, or blocks with bboxes and confidence),
   `--raw`, `--workers`, `--dpi`. One bad file no longer aborts a batch, and files are dispatched by content,
   not by extension.
+- **Video (frame-by-frame)** — Apple Vision has no video API, so `scripts/video_ocr.py` extracts frames every
+  N seconds (ffmpeg, or the bundled Swift `AVAssetImageGenerator` helper when ffmpeg is absent), OCRs each
+  frame and prints timestamped text: consecutive duplicate frames collapse, `--unique-lines` keeps only new
+  lines, `--start/--end/--every/--json` control the range and output.
 - **Self-test** — `scripts/selftest.py` generates its own fixtures (text PDF, scan, invisible-stamp scan,
   dense 9 pt table, sideways page, matrix table and its 180° flip, 12-page scan) and runs the full check
   suite; no real documents needed.
@@ -161,6 +165,8 @@ python3 scripts/selftest.py --keep  # keep the generated fixtures and print thei
 | `scripts/vision_table_row.py` | One table row by label: `render_page`, `ocr_bboxes`, `--json` |
 | `scripts/table_columns.py` | Matrix table: columns by x-coordinate, skew measurement and rotation, header binding, ИТОГО row by sums |
 | `scripts/vision_tables.py` | Structured tables via Swift Vision `RecognizeDocumentsRequest`; falls back to `table_columns.py` |
+| `scripts/video_ocr.py` | Frame-by-frame video OCR: ffmpeg or AVFoundation frames, dedupe, timestamps, JSON |
+| `scripts/video_frames.swift` | Swift AVAssetImageGenerator helper (compiled to cache on first use) |
 | `scripts/vision_tables.swift` | The Swift helper (compiled to `~/.cache/apple-vision-pdf-ocr/vision_tables_bin` on first use) |
 | `scripts/eval_accuracy.py` | Accuracy harness: CER and number exact-match by dpi on fixtures or real scans (`--manifest`) |
 | `scripts/make_test_scan.py` | Writes the three base fixtures (text PDF, PNG, scan PDF) |
@@ -234,6 +240,10 @@ python3 scripts/selftest.py --keep  # keep the generated fixtures and print thei
 - **CLI** — `--pages 1-5,9` (страницы PDF и кадры изображений), `--force-ocr`, `--json` (текст по страницам либо блоки с bbox и confidence),
   `--raw`, `--workers`, `--dpi`. Битый файл больше не обрывает пакет, а тип файла определяется по
   содержимому, а не по расширению.
+- **Видео (покадрово)** — у Apple Vision нет API для видео, поэтому `scripts/video_ocr.py` извлекает кадры с
+  шагом N секунд (ffmpeg, а без него — встроенная Swift-обёртка на `AVAssetImageGenerator`), распознаёт
+  каждый кадр и печатает текст с таймкодами: подряд идущие повторы склеиваются, `--unique-lines` оставляет
+  только новые строки, `--start/--end/--every/--json` управляют диапазоном и выводом.
 - **Самопроверка** — `scripts/selftest.py` сам строит образцы (текстовый PDF, скан, скан с невидимой
   печатью, плотная таблица 9 pt, «боковая» страница, матричная таблица и она же перевёрнутая на 180°,
   12-страничный скан) и прогоняет весь набор проверок; реальные документы не нужны.
@@ -336,6 +346,8 @@ python3 scripts/selftest.py --keep  # оставить сгенерирован�
 | `scripts/vision_table_row.py` | Одна строка таблицы по метке: `render_page`, `ocr_bboxes`, `--json` |
 | `scripts/table_columns.py` | Матричная таблица: столбцы по x-координате, измерение и разворот наклона, привязка шапки, строка ИТОГО по суммам |
 | `scripts/vision_tables.py` | Структурные таблицы через Swift Vision `RecognizeDocumentsRequest`, откат на `table_columns.py` |
+| `scripts/video_ocr.py` | Покадровый OCR видео: кадры через ffmpeg или AVFoundation, склейка повторов, таймкоды, JSON |
+| `scripts/video_frames.swift` | Swift-обёртка на AVAssetImageGenerator (компилируется в кэш при первом вызове) |
 | `scripts/vision_tables.swift` | Swift-обёртка (компилируется в `~/.cache/apple-vision-pdf-ocr/vision_tables_bin` при первом вызове) |
 | `scripts/eval_accuracy.py` | Метрика качества: CER и точность чисел по dpi на образцах или реальных сканах (`--manifest`) |
 | `scripts/make_test_scan.py` | Пишет три базовых образца (текстовый PDF, PNG, PDF-скан) |

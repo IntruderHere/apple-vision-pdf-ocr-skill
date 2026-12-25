@@ -27,6 +27,7 @@ sys.path.insert(0, _HERE)
 import fitz  # noqa: E402
 
 import make_test_scan as mts  # noqa: E402
+import video_ocr  # noqa: E402
 import vision_ocr  # noqa: E402
 
 FAILED = []
@@ -570,6 +571,36 @@ def main():
     check('EXIF Orientation=6 (повёрнутое фото): текст и сумма верно',
           'Договор поставки' in exif_txt and '1 234 567,89' in exif_txt,
           exif_txt[:100].replace('\n', ' / '))
+
+    # --- 13. видео: кадры с шага every, два слайда, склейка повторов
+    if shutil.which('ffmpeg'):
+        try:
+            vid = os.path.join(outdir, 'lecture.mp4')
+            subprocess.run(
+                ['ffmpeg', '-y', '-hide_banner', '-loglevel', 'error',
+                 '-loop', '1', '-t', '1.5', '-i', pages_img['one'],
+                 '-loop', '1', '-t', '1.5', '-i', pages_img['two'],
+                 '-filter_complex',
+                 '[0:v][1:v]concat=n=2:v=1:a=0,fps=10,scale=1280:640,format=yuv420p',
+                 '-c:v', 'libx264', '-preset', 'veryfast', vid],
+                capture_output=True, timeout=180)
+            vres = video_ocr.ocr_video(vid, every=0.5, engine='ffmpeg')
+            shown = video_ocr.select_output(vres, dedupe=True)
+            vtext = '\n'.join(r['text'] for r in shown)
+            check('видео (ffmpeg): оба слайда с таймкодами, повторы склеены',
+                  os.path.exists(vid)
+                  and len(shown) == 2
+                  and 'Договор поставки' in vtext and 'Приложение номер два' in vtext
+                  and all('t' in r and 'time' in r for r in shown),
+                  f'кадров {len(shown)}: {[r["t"] for r in shown]}')
+            vres2 = video_ocr.ocr_video(vid, every=0.5, engine='avfoundation')
+            vtext2 = '\n'.join(r['text'] for r in video_ocr.select_output(vres2))
+            check('видео (AVFoundation, без ffmpeg): те же два слайда',
+                  'Договор поставки' in vtext2
+                  and 'Приложение номер два' in vtext2,
+                  vtext2[:100].replace('\n', ' / '))
+        except Exception as exc:                 # noqa: BLE001
+            check('видео: извлечение кадров и OCR', False, str(exc)[:160])
 
     if args.keep:
         print(f'\nfixtures: {outdir}')

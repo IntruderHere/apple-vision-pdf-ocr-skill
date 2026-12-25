@@ -2,7 +2,7 @@
 name: apple-vision-pdf-ocr
 display-name: Apple Vision PDF OCR
 description: OCR сканов PDF и картинок через Apple Vision (macOS).
-version: "1.7.0"
+version: "1.8.0"
 author: ivan
 license: MIT
 platforms: [macos]
@@ -17,6 +17,9 @@ related_skills: []
 - PDF-файлы без текстового слоя (сканы, фотографии документов) — нужно извлечь текст.
 - Отдельные изображения (PNG, JPEG, TIFF, HEIC/HEIF, GIF, BMP, ICO/ICNS, WebP,
   JP2, PSD, TGA, многостраничный TIFF/GIF) — нужен OCR русского/английского текста.
+- **Видео** (mp4/mov/m4v/avi/mkv/webm…) — собрать текст покадрово с таймкодами
+  (см. «Видео»): Apple Vision сам видео не декодирует, кадры извлекаются
+  `ffmpeg` или системным AVFoundation.
 - Документы с табличками/сметами/датами словами — Accurate уровень Vision лучше Fast.
 - **Не использовать** для PDF с настоящим текстовым слоем — PyMuPDF вытянет его мгновенно; скрипт сам отличает слой от «мусорного» (см. ниже) и такие страницы пропустит.
 
@@ -329,6 +332,34 @@ for b in sorted(vision_ocr.vision_blocks(img), key=lambda b: -b['y']):
 Банд-чтение строки (`vision_table_row.py`) подхватывает клетки соседних строк —
 разбирать по арифметически сходящимся группам, не по порядку.
 
+## Видео (покадровый OCR)
+
+У Apple Vision **нет** API распознавания текста на видео — только на
+изображениях. Поэтому `scripts/video_ocr.py` раскладывает видео на кадры с шагом
+`--every` секунд и читает каждый кадр тем же `vision_ocr`:
+
+```bash
+python3 scripts/video_ocr.py lecture.mp4 --every 2               # склейка повторов
+python3 scripts/video_ocr.py call.mov --every 0.5 --start 10 --end 60 --normalize
+python3 scripts/video_ocr.py screen.mp4 --every 1 --unique-lines  # только новые строки
+python3 scripts/video_ocr.py lecture.mp4 --every 1 --json > frames.json
+```
+
+- Извлечение кадров: `ffmpeg` (по содержимому, любые контейнеры, autorotate),
+  а если ffmpeg нет — нативный `scripts/video_frames.swift` на
+  `AVAssetImageGenerator` (компилируется в кэш при первом вызове; mp4/mov/m4v).
+  `--engine auto|ffmpeg|avfoundation` — принудительный выбор.
+- **Склейка повторов**: подряд идущие кадры с тем же текстом печатаются один раз
+  (иначе говорящая голова/слайд дадут десятки дублей); `--all-frames` — печатать
+  каждый кадр, `--unique-lines` — только строки, встретившиеся впервые за всё
+  видео. Пустые кадры пропускаются (`--keep-empty` — оставить).
+- Метки времени — сетка шага от `--start` (`t=0:01:30.00 (90.00s)`); при fps-фильтре
+  ffmpeg это не точный PTS, а позиция выборки.
+- `ocr_video(path, every, start, end, engine, workers, ...)` возвращает
+  `[{t, time, text}]`; `--workers 2–4` читает кадры параллельно (Vision).
+- Для подписей/субтитров шаг 0.5–1 с; для слайдов/документа на экране 1–2 с
+  достаточно; слишком мелкий шаг лишь замедляет прогон — повторы склеиваются.
+
 ## Доказать отсутствие пункта в скане
 
 «В ТЗ нет такого требования» — утверждение, которое проверяют, а не выводят из
@@ -364,6 +395,7 @@ python3 /path/to/this/skill/scripts/selftest.py --keep # оставить обр
 разворот наклона 1.2°), `vision_tables` (структурная таблица 4×7, swift или
 откат), страницу с `/Rotate 270` (ориентация и `crop_ocr`), форматы изображений
 (png/jpg/bmp/tif/webp/heic/ico), многостраничный TIFF и EXIF Orientation=6,
+покадровый OCR видео (ffmpeg и AVFoundation, склейка повторов),
 чистку чисел и контрольные суммы ИНН/ОГРН/СНИЛС (`repair_requisites`) и
 JSON-режим CLI.
 
@@ -388,6 +420,7 @@ python3 /path/to/this/skill/vision_ocr.py scan.pdf photo.jpg > text.txt
 python3 /path/to/this/skill/vision_ocr.py big.pdf --pages 1-5,9 --json > blocks.json
 python3 /path/to/this/skill/vision_ocr.py scan.pdf --force-ocr --workers 6
 python3 /path/to/this/skill/vision_ocr.py scan.pdf --normalize --custom-words "КС-2,СМР"
+python3 /path/to/this/skill/scripts/video_ocr.py lecture.mp4 --every 2
 python3 /path/to/this/skill/scripts/eval_accuracy.py
 ```
 
