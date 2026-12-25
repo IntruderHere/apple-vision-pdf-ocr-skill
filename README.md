@@ -35,6 +35,10 @@ joined by a tab.
   with an orientation hint instead (`vision_blocks(..., orientation=1|3|6|8)`), tries both ±180° hints
   and keeps the cleaner read (box coords mapped back). On 13 real cofinancing scans: visually verified
   amounts 31/36 → 35/36, garbage tokens across the corpus 30 → 8.
+- **Orientation rescue on upright scans** — when the default read of an unrotated page contains
+  `00°0`-style garbage tokens (dense `0,00` table cells), the page is re-read once with a 180°
+  orientation hint and the cleaner result wins (boxes mapped back). On 72 real reports (24.12.2026):
+  garbage tokens 76 → 5, one amount lost at 250 dpi restored.
 - **Images** — any raster format ImageIO decodes by content: PNG, JPEG, TIFF (multi-page),
   HEIC/HEIF, GIF, BMP, ICO/ICNS (largest frame is used), WebP, JP2, PSD, TGA, with Pillow as a
   fallback for formats ImageIO refuses. EXIF orientation (phone photos) is passed to Vision as an
@@ -214,6 +218,10 @@ python3 scripts/selftest.py --keep  # keep the generated fixtures and print thei
   подсказку ориентации (`vision_blocks(..., orientation=1|3|6|8)`), пробует обе ±180° и берёт вариант
   чище (координаты переворачиваются обратно). На 13 реальных сканах софинансирования: визуально
   подтверждённые суммы 31/36 → 35/36, мусорные токены по корпусу 30 → 8.
+- **Спасание неповёрнутых сканов с нулями** — если базовое чтение страницы без `/Rotate` даёт
+  мусорные токены `00°0` (плотные таблицы из `0,00`), страница перечитывается один раз с подсказкой
+  ориентации 180°, побеждает вариант чище (координаты переворачиваются обратно). Замер на 72
+  реальных отчётах (24.12.2026): мусорных токенов 76 → 5, возвращена сумма, потерянная на 250 dpi.
 - **Картинки** — любой растровый формат, который декодирует ImageIO по содержимому: PNG, JPEG, TIFF
   (многостраничный), HEIC/HEIF, GIF, BMP, ICO/ICNS (берётся крупнейший кадр), WebP, JP2, PSD, TGA;
   Pillow — fallback для форматов, которые ImageIO не открыл. EXIF-ориентация фото передаётся Vision

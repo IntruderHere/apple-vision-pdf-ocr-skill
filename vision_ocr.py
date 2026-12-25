@@ -533,6 +533,22 @@ def _oriented_best(img, ccw, **kw):
     return b2 if _blocks_penalty(b2) < _blocks_penalty(b1) else b1
 
 
+def _upright_rescue(img, blocks, **kw):
+    """Re-read an upright page with a 180° hint when the base read has garbage.
+
+    On real scanned forms Vision's default orientation turns rows of `0,00`
+    into `00°0`; the flipped hint reads the same cells cleanly (measured on
+    the 72 reports of 24.12.2026: 40+ garbage tokens -> single digits). Only
+    one extra pass, and only for pages that actually produced garbage tokens.
+    """
+    if not blocks or _blocks_penalty(blocks) < 10:
+        return blocks
+    alt = _flip180_blocks(vision_blocks(img, orientation=3, **kw))
+    if alt and _blocks_penalty(alt) < _blocks_penalty(blocks):
+        return alt
+    return blocks
+
+
 def page_blocks(path, page_index, dpi=DEFAULT_DPI, rotate=0, **kw):
     """Vision blocks of a PDF page in the displayed (viewer) coordinate space.
 
@@ -540,11 +556,13 @@ def page_blocks(path, page_index, dpi=DEFAULT_DPI, rotate=0, **kw):
     resampling: OCR of a rotated bitmap turns thin zeros into `00°0`, see the
     real-scan findings). `rotate` adds an extra CCW rotation on top of the
     displayed page (used by `table_columns.py` to try 0/90/180/270 views).
+    Upright pages whose base read produced garbage tokens are re-read with the
+    180° hint (`_upright_rescue`) and the cleaner result wins.
     """
     img = pdf_page_cgimage(path, page_index, dpi)
     ccw = ((360 - _path_rotation(path, page_index)) % 360 + int(rotate or 0)) % 360
     if ccw == 0:
-        return ocr_upright(img, **kw)
+        return _upright_rescue(img, ocr_upright(img, **kw), **kw)
     return _oriented_best(img, ccw, **kw)
 
 
@@ -1173,7 +1191,8 @@ def _frame_blocks(img, orientation, min_confidence=0.0, **kw):
     ccw = _EXIF_TO_CCW.get(orientation, 0)
     if ccw:
         return _oriented_best(img, ccw, min_confidence=min_confidence, **kw)
-    return ocr_upright(img, min_confidence=min_confidence, **kw)
+    base = ocr_upright(img, min_confidence=min_confidence, **kw)
+    return _upright_rescue(img, base, min_confidence=min_confidence, **kw)
 
 
 def image_frame_count(path):
