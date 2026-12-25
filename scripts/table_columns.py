@@ -62,10 +62,9 @@ def val(t):
 def blocks(pdf, pno, deg, dpi=250):
     key = (pdf, pno, deg, dpi)
     if key not in _cache:
-        img = vision_ocr.pdf_page_cgimage(pdf, pno, dpi)
-        if deg:
-            img = vision_ocr.rotated_cgimage(img, deg)
-        _cache[key] = vision_ocr.vision_blocks(img)
+        # page_blocks handles the page's own /Rotate without resampling and
+        # applies `deg` as an extra CCW rotation on top of the display view
+        _cache[key] = vision_ocr.page_blocks(pdf, pno, dpi, rotate=deg or 0)
         while len(_cache) > _CACHE_LIMIT:
             _cache.popitem(last=False)
     else:
@@ -193,6 +192,9 @@ def estimate_skew(path, pno, deg=None, dpi=100, max_deg=5.0):
 def derotated_blocks(pdf, pno, deg, angle, dpi):
     """Повернуть рендер на измеренный наклон и пере-OCR-ить страницу."""
     img0 = vision_ocr.pdf_page_cgimage(pdf, pno, dpi)
+    page_rot = vision_ocr._path_rotation(pdf, pno)
+    if page_rot:
+        img0 = vision_ocr.rotated_cgimage(img0, (360 - page_rot) % 360)
     if deg:
         img0 = vision_ocr.rotated_cgimage(img0, deg)
     turned = vision_ocr.rotated_cgimage(img0, angle)

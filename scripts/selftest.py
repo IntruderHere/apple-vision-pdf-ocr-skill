@@ -462,6 +462,43 @@ def main():
           and any(k == 'ИНН' and '7707083894' in o and not ok for k, o, ok, _ in kinds),
           str(kinds)[:200])
 
+    # --- 11. страница с /Rotate 270 (портретный скан с повёрнутой таблицей):
+    # Quartz игнорирует /Rotate; раньше страница уходила в ocr_upright и
+    # разворачивалась «не туда», тонкие нули превращались в 00°0.
+    land = fitz.open()
+    lp = land.new_page(width=700, height=400)
+    lp.insert_font(fontname='F1', fontfile=font)
+    lp.insert_text((30, 40), 'Таблица 2. Сведения о расходах', fontname='F1', fontsize=12)
+    for i, row in enumerate(['1. Оплата труда', '2. Материально-техническая',
+                             '4. Материальная поддержка']):
+        lp.insert_text((30, 100 + i * 50), row, fontname='F1', fontsize=10)
+        for j, val in enumerate(['1 791 314,56', '264 000,00', '72 000,00',
+                                 '0,00', '0,00']):
+            lp.insert_text((300 + j * 70, 100 + i * 50), val, fontname='F1', fontsize=10)
+    land_png = os.path.join(outdir, 'land.png')
+    land.load_page(0).get_pixmap(dpi=200, alpha=False).save(land_png)
+    land.close()
+    rot = fitz.open()
+    rp = rot.new_page(width=400, height=700)
+    rp.insert_image(rp.rect, filename=land_png, rotate=270)
+    rp.set_rotation(270)
+    rot_pdf = os.path.join(outdir, 'rot270.pdf')
+    rot.save(rot_pdf)
+    rot.close()
+    rblocks = vision_ocr.page_blocks(rot_pdf, 0, dpi=250)
+    rtext = '\n'.join(vision_ocr.reading_order(rblocks))
+    check('/Rotate 270: page_blocks читает ориентацию верно, суммы без 00°0',
+          not vision_ocr.looks_rotated(rblocks)
+          and rtext.lstrip().startswith('Таблица 2')
+          and '1 791 314,56' in rtext and '264 000,00' in rtext
+          and '00°0' not in rtext,
+          rtext[:120].replace('\n', ' / '))
+    rcrop = vision_ocr.crop_ocr(rot_pdf, 0, '1 791 314')
+    check('/Rotate 270: crop_ocr возвращает непустую строку',
+          bool(rcrop) and any('1 791 314,56' in line
+                              for _, lines in rcrop for line in lines),
+          str(rcrop)[:160])
+
     if args.keep:
         print(f'\nfixtures: {outdir}')
     else:

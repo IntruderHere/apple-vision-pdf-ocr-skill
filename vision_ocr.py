@@ -236,6 +236,38 @@ def _cgimage_from_png(tmp_path):
     return Quartz.CGImageSourceCreateImageAtIndex(src, 0, None)
 
 
+def _page_rotation(page):
+    """Page /Rotate in degrees (0/90/180/270, clockwise for display)."""
+    import Quartz
+    return int(Quartz.CGPDFPageGetRotationAngle(page)) % 360
+
+
+def _display_to_raw_box(box, rot):
+    """Normalised box in the displayed page → same box in the unrotated render.
+
+    The displayed page is the raw Quartz render rotated clockwise by /Rotate
+    (verified against fitz by pixel match). Quartz `CGContextDrawPDFPage`
+    ignores /Rotate, so a page stored portrait with /Rotate 270 came out
+    sideways: Vision still read the text, but the line geometry was vertical
+    and `ocr_upright()` could rotate a correct page the wrong way (garbage
+    `00°0` in numeric cells). Mapping lets the region renderer crop from the
+    raw canvas and rotate the crop afterwards.
+    """
+    x0, y0, x1, y1 = box
+    corners = [(x0, y0), (x1, y0), (x0, y1), (x1, y1)]
+    if rot == 90:
+        mapped = [(1 - y, x) for x, y in corners]
+    elif rot == 180:
+        mapped = [(1 - x, 1 - y) for x, y in corners]
+    elif rot == 270:
+        mapped = [(y, 1 - x) for x, y in corners]
+    else:
+        mapped = corners
+    xs = [p[0] for p in mapped]
+    ys = [p[1] for p in mapped]
+    return min(xs), min(ys), max(xs), max(ys)
+
+
 def pdf_page_cgimage(path, page_index, dpi=DEFAULT_DPI, tmpdir=None):
     """CGImage of one PDF page: Quartz render, PyMuPDF+PNG fallback.
 
@@ -245,6 +277,12 @@ def pdf_page_cgimage(path, page_index, dpi=DEFAULT_DPI, tmpdir=None):
     (metadata says already_cfretained) and releases it on wrapper dealloc.
     The caller keeps the reference alive; the public entry points hold one
     autorelease pool per call.
+
+    /Rotate is honored: Quartz `CGContextDrawPDFPage` ignores it, so the raw
+    render is rotated clockwise by the page angle afterwards (pixel-identical
+    to the fitz fallback and to how viewers display the page). Scanned forms
+    stored as portrait + /Rotate 270 used to come out sideways, which made
+    `ocr_upright()` turn them the wrong way and garble numeric cells.
     """
     import Quartz
     try:
@@ -256,8 +294,8 @@ def pdf_page_cgimage(path, page_index, dpi=DEFAULT_DPI, tmpdir=None):
             raise RuntimeError('Quartz: page unreadable')
         media = Quartz.CGPDFPageGetBoxRect(page, Quartz.kCGPDFMediaBox)
         scale = dpi / 72.0
-        w_px = max(1, int(media.size.width * scale))
-        h_px = max(1, int(media.size.height * scale))
+        w_px = max(1, int(float(media.size.width) * scale))
+        h_px = max(1, int(float(media.size.height) * scale))
         cs = Quartz.CGColorSpaceCreateDeviceRGB()
         ctx = Quartz.CGBitmapContextCreate(
             None, w_px, h_px, 8, 0, cs, Quartz.kCGImageAlphaPremultipliedLast)
@@ -274,16 +312,18 @@ def pdf_page_cgimage(path, page_index, dpi=DEFAULT_DPI, tmpdir=None):
         return _pdf_page_cgimage_fitz(path, page_index, dpi, tmpdir)
 
 
-def pdf_region_cgimage(path, page_index, box, dpi=800, pad_px=0):
+def pdf_region_cgimage(path, page_index, box, dpi=800, pad_px=0, raw=False):
     """Render just `box` (normalised, origin bottom-left) of a PDF page.
 
     A full-page 800-dpi render of A4 is ~250 MB; cropping a rendered full page
     is the biggest memory driver in `crop_ocr`, so the region is drawn straight
-    into a context sized to it. Coordinates stay in page points, the context
-    transform maps the strip onto the bitmap.
+    into a context sized to it. `box` is in the *displayed* page coordinates
+    (same space as Vision bboxes from `page_blocks`); on a rotated page the box
+    is mapped to the raw canvas. `raw=True` returns the strip in the raw scan
+    orientation (no pixel resampling — OCR of rotated bitmaps loses thin
+    zeros); the default rotates it to the displayed orientation for viewing.
     """
     import Quartz
-    x0, y0, x1, y1 = box
     try:
         url = Quartz.CFURLCreateWithFileSystemPath(
             None, os.path.abspath(path), Quartz.kCFURLPOSIXPathStyle, False)
@@ -292,12 +332,15 @@ def pdf_region_cgimage(path, page_index, box, dpi=800, pad_px=0):
         if not page:
             raise RuntimeError('Quartz: page unreadable')
         media = Quartz.CGPDFPageGetBoxRect(page, Quartz.kCGPDFMediaBox)
-        pw_pt, ph_pt = float(media.size.width), float(media.size.height)
+        mw = float(media.size.width)
+        mh = float(media.size.height)
+        rot = _page_rotation(page)
+        rx0, ry0, rx1, ry1 = _display_to_raw_box(box, rot)
         scale = dpi / 72.0
-        px0 = max(0.0, x0 * pw_pt * scale - pad_px)
-        px1 = min(pw_pt * scale, x1 * pw_pt * scale + pad_px)
-        py0 = max(0.0, y0 * ph_pt * scale - pad_px)
-        py1 = min(ph_pt * scale, y1 * ph_pt * scale + pad_px)
+        px0 = max(0.0, rx0 * mw * scale - pad_px)
+        px1 = min(mw * scale, rx1 * mw * scale + pad_px)
+        py0 = max(0.0, ry0 * mh * scale - pad_px)
+        py1 = min(mh * scale, ry1 * mh * scale + pad_px)
         w_px = max(1, int(round(px1 - px0)))
         h_px = max(1, int(round(py1 - py0)))
         cs = Quartz.CGColorSpaceCreateDeviceRGB()
@@ -313,6 +356,10 @@ def pdf_region_cgimage(path, page_index, box, dpi=800, pad_px=0):
         img = Quartz.CGBitmapContextCreateImage(ctx)
         if not img:
             raise RuntimeError('Quartz: no CGImage')
+        if rot and not raw:
+            turned = rotated_cgimage(img, (360 - rot) % 360)
+            if turned:
+                return turned
         return img
     except Exception:
         return _pdf_region_cgimage_fitz(path, page_index, box, dpi, pad_px)
@@ -371,7 +418,7 @@ def _pdf_page_cgimage_fitz(path, page_index, dpi=DEFAULT_DPI, tmpdir=None):
 
 # ------------------------------------------------------------------ OCR ---
 def vision_blocks(cgimage, min_confidence=0.0, languages=None,
-                  custom_words=None, auto_detect_language=False):
+                  custom_words=None, auto_detect_language=False, orientation=1):
     """Vision OCR with geometry: one dict per text block.
 
     Keys: text, confidence, x, y, w, h — normalised 0..1, origin BOTTOM-left
@@ -379,6 +426,9 @@ def vision_blocks(cgimage, min_confidence=0.0, languages=None,
     an empty list must mean "nothing recognised", not "the request broke".
     `custom_words` biases reading towards document vocabulary (КС-2, СМР,
     counterparty names); `languages` order matters — the first is primary.
+    `orientation` is a CGImagePropertyOrientation number (1 up, 3 180°, 6/8
+    ±90°): Vision applies it without resampling the pixels, unlike rotating
+    the bitmap (which blurs thin digits into `00°0` on real scans).
     """
     import Vision
     req = Vision.VNRecognizeTextRequest.alloc().init()
@@ -389,7 +439,8 @@ def vision_blocks(cgimage, min_confidence=0.0, languages=None,
         req.setAutomaticallyDetectsLanguage_(True)
     req.setRecognitionLevel_(Vision.VNRequestTextRecognitionLevelAccurate)
     req.setUsesLanguageCorrection_(True)
-    handler = Vision.VNImageRequestHandler.alloc().initWithCGImage_options_(cgimage, None)
+    handler = Vision.VNImageRequestHandler.alloc().initWithCGImage_orientation_options_(
+        cgimage, int(orientation), None)
     ok, err = handler.performRequests_error_([req], None)
     if not ok:
         raise RuntimeError(f'Vision OCR failed: {err}')
@@ -417,6 +468,89 @@ def vision_blocks(cgimage, min_confidence=0.0, languages=None,
             'h': float(b.size.height),
         })
     return out
+
+
+# ------------------------------------------------------------- orientation ---
+_GARBAGE_RE = re.compile(r'00°0|0[°ОО]0|0О0|ООО,|(?<!\d)ОО0(?!\d)')
+# CGImagePropertyOrientation to rotate the raw scan CCW by a given angle for
+# display (8 = left/90°, 3 = down/180°, 6 = right/270°).
+_ORI_CCW = {0: 1, 90: 8, 180: 3, 270: 6}
+_ORI_CCW_FLIPPED = {0: 3, 90: 6, 180: 1, 270: 8}
+_ROT_CACHE = {}
+
+
+def _flip180_blocks(blocks):
+    """Bring bboxes from a 180°-flipped orientation frame back to base frame."""
+    out = []
+    for b in blocks:
+        c = dict(b)
+        c['x'] = 1.0 - (b['x'] + b['w'])
+        c['y'] = 1.0 - (b['y'] + b['h'])
+        out.append(c)
+    return out
+
+
+def _blocks_penalty(blocks):
+    """Lower is better: OCR garbage tokens weigh more than low confidence."""
+    if not blocks:
+        return 10 ** 6
+    text = '\n'.join(reading_order(blocks))
+    garbage = len(_GARBAGE_RE.findall(text))
+    low = sum(1 for b in blocks if b['confidence'] < 0.5)
+    return garbage * 10 + low
+
+
+def _path_rotation(path, page_index):
+    """Page /Rotate (fitz view, same value as Quartz CGPDFPageGetRotationAngle)."""
+    key = (os.path.abspath(path), page_index)
+    if key not in _ROT_CACHE:
+        with fitz.open(path) as doc:
+            _ROT_CACHE[key] = int(doc.load_page(page_index).rotation) % 360
+    return _ROT_CACHE[key]
+
+
+def _oriented_best(img, ccw, **kw):
+    """OCR a raw scan for a page displayed rotated CCW by `ccw`.
+
+    Vision accepts the orientation as a hint and does not resample pixels. For
+    real scanned forms the 180°-flipped hint often reads tiny zeros far better
+    (no `00°0` garbage), so both hints are tried and the cleaner result wins;
+    flipped bboxes are mapped back to the display frame. Coordinates returned
+    are in the display frame.
+    """
+    base = _ORI_CCW[ccw]
+    flip = _ORI_CCW_FLIPPED[ccw]
+    b1 = vision_blocks(img, orientation=base, **kw)
+    b2 = _flip180_blocks(vision_blocks(img, orientation=flip, **kw))
+    if not b1:
+        return b2
+    if not b2:
+        return b1
+    return b2 if _blocks_penalty(b2) < _blocks_penalty(b1) else b1
+
+
+def page_blocks(path, page_index, dpi=DEFAULT_DPI, rotate=0, **kw):
+    """Vision blocks of a PDF page in the displayed (viewer) coordinate space.
+
+    Honors the page's /Rotate via Vision orientation hints (no bitmap
+    resampling: OCR of a rotated bitmap turns thin zeros into `00°0`, see the
+    real-scan findings). `rotate` adds an extra CCW rotation on top of the
+    displayed page (used by `table_columns.py` to try 0/90/180/270 views).
+    """
+    img = pdf_page_cgimage(path, page_index, dpi)
+    ccw = ((360 - _path_rotation(path, page_index)) % 360 + int(rotate or 0)) % 360
+    if ccw == 0:
+        return ocr_upright(img, **kw)
+    return _oriented_best(img, ccw, **kw)
+
+
+def region_blocks(sub, path, page_index, **kw):
+    """Vision blocks of a raw region crop (from pdf_region_cgimage raw=True)
+    in the displayed page frame, honoring the page /Rotate."""
+    ccw = (360 - _path_rotation(path, page_index)) % 360
+    if ccw == 0:
+        return ocr_upright(sub, **kw)
+    return _oriented_best(sub, ccw, **kw)
 
 
 def rotated_cgimage(cgimage, degrees):
@@ -456,30 +590,32 @@ def _heading_score(blocks):
 
 
 def ocr_upright(cgimage, min_confidence=0.0, **kw):
-    """Vision blocks of an image, rotated upright if the page is sideways.
+    """Vision blocks of an image, turned upright if the page is sideways.
 
     Vision recognises text at any angle but reports bboxes in the unrotated
-    image, so line grouping falls apart on a sideways page. Only a sideways
-    page pays for the extra passes; an upright page is never re-rotated, and
-    180°-rotated scans are left as Vision reads them (there is no cheap signal
-    that says which way round a page is — crop/rotate it upright beforehand).
+    image, so line grouping falls apart on a sideways page. A sideways page is
+    re-read with a Vision orientation hint (no bitmap resampling — rotated
+    bitmaps lose thin zeros on real scans); candidates include the original
+    read, and the variant with fewer garbage tokens / low-confidence blocks
+    wins, with ties going to the upright candidate. 180° scans cannot be told
+    apart this way; crop/rotate them beforehand.
     Extra keyword arguments go to `vision_blocks` (languages, custom_words,
     auto_detect_language).
     """
     blocks = vision_blocks(cgimage, min_confidence=min_confidence, **kw)
     if not looks_rotated(blocks):
         return blocks
-    candidates = []
-    for degrees in (90, 270):
-        turned = rotated_cgimage(cgimage, degrees)
-        if not turned:
-            continue
-        alt = vision_blocks(turned, min_confidence=min_confidence, **kw)
+    candidates = [(blocks, False)]
+    for orientation in (6, 8):
+        alt = vision_blocks(cgimage, min_confidence=min_confidence,
+                            orientation=orientation, **kw)
         if alt and not looks_rotated(alt):
-            candidates.append(alt)
-    if not candidates:
+            candidates.append((alt, True))
+    if len(candidates) == 1:
         return blocks
-    return max(candidates, key=_heading_score)
+    return min(candidates, key=lambda item: (_blocks_penalty(item[0]),
+                                             0 if item[1] else 1,
+                                             -_heading_score(item[0])))[0]
 
 
 def _same_line(a, b):
@@ -559,8 +695,10 @@ def vision_ocr_lines(cgimage, ordered=True, sep='\t', **kw):
 @_scoped
 def vision_page(path, page_index, dpi=DEFAULT_DPI, ordered=True, **kw):
     """OCR one PDF page: text, one visual line per output line."""
-    img = pdf_page_cgimage(path, page_index, dpi)
-    return '\n'.join(vision_ocr_lines(img, ordered=ordered, **kw))
+    blocks = page_blocks(path, page_index, dpi, **kw)
+    if not ordered:
+        return '\n'.join(b['text'] for b in blocks)
+    return '\n'.join(reading_order(blocks))
 
 
 # -------------------------------------------------- high-res re-OCR (crop) ---
@@ -610,10 +748,9 @@ def crop_ocr(path, page_index, needle, det_dpi=300, dpi=800, pad=25,
     Returns list of (matched_text, [lines_of_the_crop]); [] if nothing matched.
     """
     def _detect(dpi_det):
-        # NOT ocr_upright: bboxes must stay in the page's own coordinates,
-        # because the crop is taken from an unrotated render. A sideways page
-        # would otherwise yield boxes in rotated space and an empty crop.
-        return vision_blocks(pdf_page_cgimage(path, page_index, dpi_det))
+        # bboxes stay in the displayed page frame, the same space the crop
+        # is taken from (pdf_region_cgimage maps the box to the raw canvas)
+        return page_blocks(path, page_index, dpi_det)
 
     with _pool_scope():
         det_used = det_dpi
@@ -648,8 +785,13 @@ def crop_ocr(path, page_index, needle, det_dpi=300, dpi=800, pad=25,
         pad_px = int(round(pad * dpi / float(det_used)))
         results = []
         for matched_text, (x0, y0, x1, y1) in boxes:
-            sub = pdf_region_cgimage(path, page_index, (x0, y0, x1, y1), dpi, pad_px)
-            lines = vision_ocr_lines(sub) if sub else []
+            sub = pdf_region_cgimage(path, page_index, (x0, y0, x1, y1), dpi,
+                                     pad_px, raw=True)
+            if sub:
+                sub_blocks = region_blocks(sub, path, page_index)
+                lines = reading_order(sub_blocks)
+            else:
+                lines = []
             results.append((matched_text, lines))
         return results
 
@@ -755,10 +897,9 @@ def repair_requisites(path, page_index, dpi=DEFAULT_DPI, reread_dpi=800):
     crop; the result is 'fixed' when the new digits pass the checksum.
     Returns a list of dicts: kind, original, reread, ok, fixed.
     """
-    img = pdf_page_cgimage(path, page_index, dpi)
     out = []
     with _pool_scope():
-        for b in vision_blocks(img):
+        for b in page_blocks(path, page_index, dpi):
             kind, ok = check_requisite(b['text'])
             if kind is None or ok:
                 if kind and ok:
@@ -767,8 +908,10 @@ def repair_requisites(path, page_index, dpi=DEFAULT_DPI, reread_dpi=800):
                                 'corrected': b['text']})
                 continue
             box = (b['x'], b['y'], b['x'] + b['w'], b['y'] + b['h'])
-            sub = pdf_region_cgimage(path, page_index, box, reread_dpi, pad_px=12)
-            candidates = [t for t in (vision_ocr_lines(sub) if sub else [])]
+            sub = pdf_region_cgimage(path, page_index, box, reread_dpi,
+                                     pad_px=12, raw=True)
+            candidates = (reading_order(region_blocks(sub, path, page_index))
+                          if sub else [])
             fixed = None
             for cand in candidates:
                 for token in re.findall(r'[\d\s\-]{10,}', cand):
@@ -878,8 +1021,8 @@ def ocr_pdf_pages(path, dpi=DEFAULT_DPI, workers=None, progress=None,
             # and empty pages on long runs).
             with _pool_scope():
                 try:
-                    img = pdf_page_cgimage(path, page_index, dpi)
-                    return page_index, 'blocks', ocr_upright(img, **vision_kw)
+                    return page_index, 'blocks', page_blocks(path, page_index,
+                                                             dpi, **vision_kw)
                 except Exception as e:
                     return page_index, 'error', f'[OCR ERROR p{page_index + 1}: {e}]'
 

@@ -30,6 +30,11 @@ joined by a tab.
   no ground truth, because Vision confidence stays at 1.0 even on wrong digits.
 - **Vocabulary and language** — `--custom-words` passes a vocabulary (КС-2, СМР, names) to Vision;
   `--auto-lang` lets it detect the page language.
+- **Page `/Rotate` without resampling** — Quartz ignores `/Rotate`, and rotating the bitmap before OCR
+  blurs thin zeros into `00°0` on real scans (20-30 % of cells). `page_blocks()` gives Vision the image
+  with an orientation hint instead (`vision_blocks(..., orientation=1|3|6|8)`), tries both ±180° hints
+  and keeps the cleaner read (box coords mapped back). On 13 real cofinancing scans: visually verified
+  amounts 31/36 → 35/36, garbage tokens across the corpus 30 → 8.
 - **Images** — PNG/JPG/TIFF/HEIC via ImageIO; PIL only as a fallback for exotic formats.
 - **Reading order** — blocks are grouped into visual lines by bbox overlap, sorted top→bottom, cells joined
   with a tab; text-layer pages go through the same path. `--raw` keeps Vision's own order for debugging.
@@ -149,7 +154,7 @@ python3 scripts/selftest.py --keep  # keep the generated fixtures and print thei
 | File | Description |
 |---|---|
 | `SKILL.md` | The skill itself: strategy, pyobjc pitfalls, reading order, form-header playbook, verification |
-| `vision_ocr.py` | CLI + library (`ocr_pdf`, `ocr_pdf_pages`, `vision_blocks`, `reading_order`, `crop_ocr`, `pdf_page_cgimage`, `pdf_region_cgimage`) |
+| `vision_ocr.py` | CLI + library (`ocr_pdf`, `ocr_pdf_pages`, `vision_blocks`, `page_blocks`, `region_blocks`, `reading_order`, `crop_ocr`, `pdf_page_cgimage`, `pdf_region_cgimage`) |
 | `scripts/vision_table_row.py` | One table row by label: `render_page`, `ocr_bboxes`, `--json` |
 | `scripts/table_columns.py` | Matrix table: columns by x-coordinate, skew measurement and rotation, header binding, ИТОГО row by sums |
 | `scripts/vision_tables.py` | Structured tables via Swift Vision `RecognizeDocumentsRequest`; falls back to `table_columns.py` |
@@ -195,6 +200,11 @@ python3 scripts/selftest.py --keep  # keep the generated fixtures and print thei
   единственный сигнал ошибки без эталона, поскольку confidence у Vision остаётся 1.0 даже при неверных цифрах.
 - **Словарь и язык** — `--custom-words` передаёт Vision словарь (КС-2, СМР, названия контрагентов);
   `--auto-lang` включает автоопределение языка страницы.
+- **/Rotate страниц без ресемплинга** — Quartz игнорирует `/Rotate`, а поворот битмапа перед OCR
+  размывает тонкие нули в `00°0` на реальных сканах (20–30 % ячеек). `page_blocks()` передаёт Vision
+  подсказку ориентации (`vision_blocks(..., orientation=1|3|6|8)`), пробует обе ±180° и берёт вариант
+  чище (координаты переворачиваются обратно). На 13 реальных сканах софинансирования: визуально
+  подтверждённые суммы 31/36 → 35/36, мусорные токены по корпусу 30 → 8.
 - **Картинки** — PNG/JPG/TIFF/HEIC через ImageIO; PIL только как fallback для экзотических форматов.
 - **Порядок чтения** — блоки собираются в визуальные строки по перекрытию bbox, сортируются сверху вниз,
   клетки склеиваются табом; страницы с текстовым слоем идут тем же путём. `--raw` оставляет порядок Vision
@@ -316,7 +326,7 @@ python3 scripts/selftest.py --keep  # оставить сгенерирован�
 | Файл | Описание |
 |---|---|
 | `SKILL.md` | Сам скилл: стратегия, подводные камни pyobjc, порядок чтения, шапка бланков, верификация |
-| `vision_ocr.py` | CLI + библиотека (`ocr_pdf`, `ocr_pdf_pages`, `vision_blocks`, `reading_order`, `crop_ocr`, `pdf_page_cgimage`, `pdf_region_cgimage`) |
+| `vision_ocr.py` | CLI + библиотека (`ocr_pdf`, `ocr_pdf_pages`, `vision_blocks`, `page_blocks`, `region_blocks`, `reading_order`, `crop_ocr`, `pdf_page_cgimage`, `pdf_region_cgimage`) |
 | `scripts/vision_table_row.py` | Одна строка таблицы по метке: `render_page`, `ocr_bboxes`, `--json` |
 | `scripts/table_columns.py` | Матричная таблица: столбцы по x-координате, измерение и разворот наклона, привязка шапки, строка ИТОГО по суммам |
 | `scripts/vision_tables.py` | Структурные таблицы через Swift Vision `RecognizeDocumentsRequest`, откат на `table_columns.py` |
