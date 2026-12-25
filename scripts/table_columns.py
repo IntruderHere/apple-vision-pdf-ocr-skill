@@ -88,21 +88,32 @@ def blocks(pdf, pno, deg, dpi=250):
 
 
 def upright_deg(pdf, pno, dpi=250):
-    """Ориентация, в которой длинные блоки широкие и заголовок у верхней кромки."""
-    best = None
-    for deg in (0, 90, 180, 270):
+    """Ориентация, в которой длинные блоки широкие и заголовок у верхней кромки.
+
+    Если страница уже горизонтальна (deg 0 даёт широкие текстовые блоки),
+    остальные три OCR-прохода не делаются: перевёрнутая на 180° страница
+    ловится `mirrored()` в `analyse()` по геометрии подписей строк.
+    """
+    def score(deg):
         bl = blocks(pdf, pno, deg, dpi)
         longs = [b for b in bl if len(b['text']) > 15 and not is_amount(b['text'])]
         if not longs:
-            continue
+            return None
         ratio = sum((b['w'] / b['h'] if b['h'] else 0) for b in longs) / len(longs)
         if ratio < 3:                      # текст «на боку» — не наш вариант
-            continue
+            return None
         titles = [b for b in bl if 'Таблица' in b['text'] or 'Продолжение' in b['text']]
         ytop = max((b['y'] + b['h'] / 2) for b in titles) if titles else 0.5
-        score = ratio + 5 * ytop
-        if best is None or score > best[1]:
-            best = (deg, score)
+        return ratio + 5 * ytop
+
+    s0 = score(0)
+    if s0 is not None:
+        return 0
+    best = None
+    for deg in (90, 180, 270):
+        sc = score(deg)
+        if sc is not None and (best is None or sc > best[1]):
+            best = (deg, sc)
     return best[0] if best else 0
 
 
@@ -222,14 +233,15 @@ def estimate_skew(path, pno, deg=None, dpi=100, max_deg=5.0):
 
 
 def derotated_blocks(pdf, pno, deg, angle, dpi):
-    """Повернуть рендер на измеренный наклон и пере-OCR-ить страницу."""
+    """Повернуть рендер на измеренный наклон и пере-OCR-ить страницу.
+
+    Один поворот на суммарный угол вместо трёх последовательных: каждый
+    промежуточный `rotated_cgimage` ресемплит битмап и мылит цифры.
+    """
     img0 = vision_ocr.pdf_page_cgimage(pdf, pno, dpi)
     page_rot = vision_ocr._path_rotation(pdf, pno)
-    if page_rot:
-        img0 = vision_ocr.rotated_cgimage(img0, (360 - page_rot) % 360)
-    if deg:
-        img0 = vision_ocr.rotated_cgimage(img0, deg)
-    turned = vision_ocr.rotated_cgimage(img0, angle)
+    total = ((360 - page_rot) % 360 + int(deg or 0) + float(angle or 0)) % 360
+    turned = img0 if abs(total) < 1e-6 else vision_ocr.rotated_cgimage(img0, total)
     if not turned:
         return None
     bl = vision_ocr.vision_blocks(turned)
@@ -238,9 +250,10 @@ def derotated_blocks(pdf, pno, deg, angle, dpi):
 
 
 def analyse(pdf, pno, deg=None, xtol=0.010, ytol=0.008, dpi=250):
-    deg = upright_deg(pdf, pno, dpi) if deg is None else deg
+    auto = deg is None
+    deg = upright_deg(pdf, pno, dpi) if auto else deg
     bl = blocks(pdf, pno, deg, dpi)
-    if deg is not None and mirrored(bl):
+    if auto and mirrored(bl):
         # автоповорот ошибся на 180°: текст читается, но столбцы идут справа налево
         deg = (deg + 180) % 360
         bl = blocks(pdf, pno, deg, dpi)

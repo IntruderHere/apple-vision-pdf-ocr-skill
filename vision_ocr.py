@@ -25,6 +25,7 @@ Usage:
   validate requisites without ground truth.
 """
 import argparse
+import collections
 import functools
 import json
 import os
@@ -283,6 +284,46 @@ def _display_to_raw_box(box, rot):
     return min(xs), min(ys), max(xs), max(ys)
 
 
+_PDF_CACHE = collections.OrderedDict()
+_PDF_CACHE_LOCK = threading.Lock()
+_PDF_CACHE_LIMIT = 4
+
+
+def _open_cgpdf(path):
+    """CGPDFDocument for `path`, LRU-cached by (mtime, size).
+
+    crop_ocr/repair_requisites render dozens of crops from one file; opening
+    and parsing the PDF on every call was the dominant fixed cost. Thread-safe;
+    a replaced file gets a new cache key.
+    """
+    import Quartz
+    ap = os.path.abspath(path)
+    try:
+        st = os.stat(ap)
+        key = (ap, st.st_mtime_ns, st.st_size)
+    except OSError:
+        key = None
+    if key is not None:
+        with _PDF_CACHE_LOCK:
+            doc = _PDF_CACHE.get(key)
+            if doc is not None:
+                _PDF_CACHE.move_to_end(key)
+                return doc
+    url = Quartz.CFURLCreateWithFileSystemPath(
+        None, ap, Quartz.kCFURLPOSIXPathStyle, False)
+    doc = Quartz.CGPDFDocumentCreateWithURL(url)
+    if doc is not None and key is not None:
+        with _PDF_CACHE_LOCK:
+            old = _PDF_CACHE.get(key)
+            if old is not None:
+                _PDF_CACHE.move_to_end(key)
+                return old
+            _PDF_CACHE[key] = doc
+            while len(_PDF_CACHE) > _PDF_CACHE_LIMIT:
+                _PDF_CACHE.popitem(last=False)
+    return doc
+
+
 @_scoped
 def pdf_page_cgimage(path, page_index, dpi=DEFAULT_DPI, tmpdir=None):
     """CGImage of one PDF page: Quartz render, PyMuPDF+PNG fallback.
@@ -304,9 +345,7 @@ def pdf_page_cgimage(path, page_index, dpi=DEFAULT_DPI, tmpdir=None):
     """
     import Quartz
     try:
-        url = Quartz.CFURLCreateWithFileSystemPath(
-            None, os.path.abspath(path), Quartz.kCFURLPOSIXPathStyle, False)
-        doc = Quartz.CGPDFDocumentCreateWithURL(url)
+        doc = _open_cgpdf(path)
         page = Quartz.CGPDFDocumentGetPage(doc, page_index + 1) if doc else None  # 1-based!
         if not page:
             raise RuntimeError('Quartz: page unreadable')
@@ -344,9 +383,7 @@ def pdf_region_cgimage(path, page_index, box, dpi=800, pad_px=0, raw=False):
     """
     import Quartz
     try:
-        url = Quartz.CFURLCreateWithFileSystemPath(
-            None, os.path.abspath(path), Quartz.kCFURLPOSIXPathStyle, False)
-        doc = Quartz.CGPDFDocumentCreateWithURL(url)
+        doc = _open_cgpdf(path)
         page = Quartz.CGPDFDocumentGetPage(doc, page_index + 1) if doc else None
         if not page:
             raise RuntimeError('Quartz: page unreadable')
@@ -1066,13 +1103,14 @@ def crop_ocr(path, page_index, needle, det_dpi=300, dpi=800, pad=25,
         pad_px = int(round(pad * dpi / float(det_used)))
         results = []
         for matched_text, (x0, y0, x1, y1) in boxes:
-            sub = pdf_region_cgimage(path, page_index, (x0, y0, x1, y1), dpi,
-                                     pad_px, raw=True)
-            if sub:
-                sub_blocks = region_blocks(sub, path, page_index, **kw)
-                lines = reading_order(sub_blocks)
-            else:
-                lines = []
+            with _pool_scope():
+                sub = pdf_region_cgimage(path, page_index, (x0, y0, x1, y1), dpi,
+                                         pad_px, raw=True)
+                if sub:
+                    sub_blocks = region_blocks(sub, path, page_index, **kw)
+                    lines = reading_order(sub_blocks)
+                else:
+                    lines = []
             results.append((matched_text, lines))
         return results
 
@@ -1218,10 +1256,11 @@ def repair_requisites(path, page_index, dpi=DEFAULT_DPI, reread_dpi=800, **kw):
                                 'corrected': b['text']})
                 continue
             box = (b['x'], b['y'], b['x'] + b['w'], b['y'] + b['h'])
-            sub = pdf_region_cgimage(path, page_index, box, reread_dpi,
-                                     pad_px=12, raw=True)
-            candidates = (reading_order(region_blocks(sub, path, page_index, **kw))
-                          if sub else [])
+            with _pool_scope():
+                sub = pdf_region_cgimage(path, page_index, box, reread_dpi,
+                                         pad_px=12, raw=True)
+                candidates = (reading_order(region_blocks(sub, path, page_index, **kw))
+                              if sub else [])
             fixed = None
             for cand in candidates:
                 for token in re.findall(r'[\d\s\-]{10,}', cand):
@@ -1294,8 +1333,8 @@ def ocr_pdf_pages(path, dpi=DEFAULT_DPI, workers=None, progress=None,
     kind is 'text' (trusted text layer), 'blocks' (Vision blocks) or 'error'
     (message string). `pages` is 1-based (a spec string like "1-5,9" or any
     iterable of ints); `force_ocr` OCRs every selected page regardless of its
-    text layer. `progress(page_index, text)` fires as pages finish, so with
-    workers > 1 the call order follows completion, not page numbers.
+    text layer. `progress(page_index, text)` currently fires after all OCR
+    pages complete (in page order), not as each worker finishes.
     `languages`, `custom_words`, `auto_detect_language` go to `vision_blocks`.
     """
     results = {}
@@ -1397,25 +1436,6 @@ def ocr_pdf(path, dpi=DEFAULT_DPI, workers=None, progress=None, force_ocr=False,
         body = '\n'.join(reading_order(payload)) if kind == 'blocks' else payload
         out.append(f'--- page {page_no} ---\n{body}')
     return '\n\n'.join(out)
-
-
-def _image_cgimage_via_pil(path):
-    """Fallback loader for formats ImageIO refuses: PIL → PNG → CGImage."""
-    from PIL import Image
-    import tempfile
-    with Image.open(path) as im:
-        im.draft('RGB', (2500, 2500))
-        im = im.convert('RGB')
-        fd, tmp = tempfile.mkstemp(suffix='.png')
-        os.close(fd)
-        im.save(tmp, 'PNG')
-    try:
-        return _cgimage_from_png(tmp)
-    finally:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
 
 
 _ICON_UTIS = ('com.microsoft.ico', 'com.apple.icns', 'public.icns')
@@ -1638,9 +1658,9 @@ def main():
     ap.add_argument('--auto-lang', action='store_true',
                     help='let Vision detect the page language itself')
     ap.add_argument('--normalize', action='store_true',
-                    help='clean numeric artifacts (746 703.08 → 746 703,08, №)')
+                    help='clean numeric artifacts in text output (746 703.08 → 746 703,08, №)')
     ap.add_argument('--raw', action='store_true',
-                    help='keep Vision block order instead of reading order')
+                    help='keep Vision block order instead of reading order (text output only)')
     ap.add_argument('--json', action='store_true',
                     help='emit JSON: per-page text or blocks with bboxes')
     args = ap.parse_args()

@@ -638,8 +638,8 @@ def main():
     im_one.save(os.path.join(img_dir, 'a.tif'))
     try:
         im_one.save(os.path.join(img_dir, 'a.webp'))
-    except Exception:
-        pass
+    except Exception as exc:                 # noqa: BLE001
+        print(f'SKIP  изображение a.webp: Pillow не умеет webp ({exc})')
     im_one.save(os.path.join(img_dir, 'multi.tiff'), save_all=True,
                 append_images=[im_two])
     im_one.resize((256, 128)).save(os.path.join(img_dir, 'a.ico'),
@@ -648,8 +648,8 @@ def main():
         subprocess.run(['sips', '-s', 'format', 'heic', pages_img['one'],
                         '--out', os.path.join(img_dir, 'a.heic')],
                        capture_output=True, timeout=60)
-    except Exception:
-        pass
+    except Exception as exc:                 # noqa: BLE001
+        print(f'SKIP  изображение a.heic: sips не сконвертировал ({exc})')
     exif = _PILImage.Exif()
     exif[0x0112] = 6
     im_one.rotate(-90, expand=True).save(os.path.join(img_dir, 'exif6.jpg'),
