@@ -1,7 +1,7 @@
-# Apple Vision PDF OCR — a skill for agents (macOS only)
+# AV OCR — a skill for agents (macOS only)
 
 A skill that teaches an AI agent to extract text from scanned PDFs and images with Apple Vision, plus a
-standalone script (`vision_ocr.py`) you can call directly. Current version: **v1.9.7** (see `CHANGELOG.md`).
+standalone script (`vision_ocr.py`) you can call directly. Current version: **v1.9.8** (see `CHANGELOG.md`).
 It works with any agent that can read `SKILL.md`
 and run shell commands; the only hard requirement is macOS.
 
@@ -107,15 +107,15 @@ python3 -m pip install -r requirements.txt
 The skill is a folder containing `SKILL.md`; the folder name is the skill name.
 
 ```bash
-git clone https://github.com/IntruderHere/apple-vision-pdf-ocr-skill.git apple-vision-pdf-ocr
+git clone https://github.com/IntruderHere/av-ocr-skill.git av-ocr
 ```
 
 Then put that folder where your agent looks for skills — the layout is the same everywhere, only the parent
 directory differs (user-level or project-level, per agent):
 
 ```bash
-~/.hermes/skills/media/apple-vision-pdf-ocr        # Hermes Agent, user-level
-<project>/.agents/skills/apple-vision-pdf-ocr      # project-level convention
+~/.hermes/skills/media/av-ocr        # Hermes Agent, user-level
+<project>/.agents/skills/av-ocr      # project-level convention
 ```
 
 An agent that has no skill folders at all can simply be pointed at `SKILL.md` and `vision_ocr.py`: the
@@ -189,7 +189,7 @@ python3 scripts/selftest.py --keep  # keep the generated fixtures and print thei
 | `scripts/vision_tables.py` | Structured tables via Swift Vision `RecognizeDocumentsRequest`; falls back to `table_columns.py` |
 | `scripts/video_ocr.py` | Frame-by-frame video OCR: ffmpeg or AVFoundation frames, dedupe, timestamps, JSON |
 | `scripts/video_frames.swift` | Swift AVAssetImageGenerator helper (compiled to cache on first use) |
-| `scripts/vision_tables.swift` | The Swift helper (compiled to `~/.cache/apple-vision-pdf-ocr/vision_tables_bin` on first use) |
+| `scripts/vision_tables.swift` | The Swift helper (compiled to `~/.cache/av-ocr/vision_tables_bin` on first use) |
 | `scripts/eval_accuracy.py` | Accuracy harness: CER and number exact-match by dpi on fixtures or real scans (`--manifest`) |
 | `scripts/make_test_scan.py` | Writes the three base fixtures (text PDF, PNG, scan PDF) |
 | `scripts/selftest.py` | Full self-test on generated fixtures |
@@ -212,7 +212,7 @@ python3 scripts/selftest.py --keep  # keep the generated fixtures and print thei
 
 ## Русский
 
-Текущая версия: **v1.9.7** (см. `CHANGELOG.md`).
+Текущая версия: **v1.9.8** (см. `CHANGELOG.md`).
 
 ### Что делает
 
@@ -313,15 +313,15 @@ python3 -m pip install -r requirements.txt
 Скилл — это папка с `SKILL.md`; имя папки = имя скилла.
 
 ```bash
-git clone https://github.com/IntruderHere/apple-vision-pdf-ocr-skill.git apple-vision-pdf-ocr
+git clone https://github.com/IntruderHere/av-ocr-skill.git av-ocr
 ```
 
 Дальше папку кладут туда, где ваш агент ищет скиллы — раскладка везде одна, различается только родительский
 каталог (пользовательский или проектный, по правилам конкретного агента):
 
 ```bash
-~/.hermes/skills/media/apple-vision-pdf-ocr        # Hermes Agent, пользовательский уровень
-<project>/.agents/skills/apple-vision-pdf-ocr      # проектная конвенция
+~/.hermes/skills/media/av-ocr        # Hermes Agent, пользовательский уровень
+<project>/.agents/skills/av-ocr      # проектная конвенция
 ```
 
 Агенту, который вообще не умеет папки скиллов, достаточно указать на `SKILL.md` и `vision_ocr.py`:
@@ -395,7 +395,7 @@ python3 scripts/selftest.py --keep  # оставить сгенерирован�
 | `scripts/vision_tables.py` | Структурные таблицы через Swift Vision `RecognizeDocumentsRequest`, откат на `table_columns.py` |
 | `scripts/video_ocr.py` | Покадровый OCR видео: кадры через ffmpeg или AVFoundation, склейка повторов, таймкоды, JSON |
 | `scripts/video_frames.swift` | Swift-обёртка на AVAssetImageGenerator (компилируется в кэш при первом вызове) |
-| `scripts/vision_tables.swift` | Swift-обёртка (компилируется в `~/.cache/apple-vision-pdf-ocr/vision_tables_bin` при первом вызове) |
+| `scripts/vision_tables.swift` | Swift-обёртка (компилируется в `~/.cache/av-ocr/vision_tables_bin` при первом вызове) |
 | `scripts/eval_accuracy.py` | Метрика качества: CER и точность чисел по dpi на образцах или реальных сканах (`--manifest`) |
 | `scripts/make_test_scan.py` | Пишет три базовых образца (текстовый PDF, PNG, PDF-скан) |
 | `scripts/selftest.py` | Полная самопроверка на сгенерированных образцах |

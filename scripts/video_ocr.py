@@ -28,7 +28,7 @@ sys.path.insert(0, _SKILL_DIR)
 import vision_ocr  # noqa: E402
 
 _SRC = os.path.join(_HERE, 'video_frames.swift')
-_CACHE_DIR = os.path.join(os.path.expanduser('~'), '.cache', 'apple-vision-pdf-ocr')
+_CACHE_DIR = os.path.join(os.path.expanduser('~'), '.cache', 'av-ocr')
 _BIN = os.path.join(_CACHE_DIR, 'video_frames_bin')
 VIDEO_EXT = ('.mp4', '.mov', '.m4v', '.avi', '.mkv', '.webm', '.mpg', '.mpeg',
              '.3gp', '.ts')

@@ -28,7 +28,7 @@ import fitz  # noqa: E402
 import vision_ocr  # noqa: E402  (поднимает sys.path и настройки OCR)
 
 _SRC = os.path.join(_HERE, 'vision_tables.swift')
-_CACHE_DIR = os.path.join(os.path.expanduser('~'), '.cache', 'apple-vision-pdf-ocr')
+_CACHE_DIR = os.path.join(os.path.expanduser('~'), '.cache', 'av-ocr')
 _BIN = os.path.join(_CACHE_DIR, 'vision_tables_bin')
 
 

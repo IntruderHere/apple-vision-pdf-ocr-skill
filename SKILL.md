@@ -1,8 +1,8 @@
 ---
-name: apple-vision-pdf-ocr
-display-name: Apple Vision PDF OCR
+name: av-ocr
+display-name: AV OCR
 description: OCR сканов PDF и картинок через Apple Vision (macOS).
-version: "1.9.7"
+version: "1.9.8"
 author: ivan
 license: MIT
 platforms: [macos]
@@ -10,7 +10,7 @@ tags: [ocr, pdf, images, vision, quartz, pyobjc]
 related_skills: []
 ---
 
-# Apple Vision OCR для PDF и картинок (macOS)
+# AV OCR — Apple Vision OCR для PDF и картинок (macOS)
 
 ## When to Use
 
@@ -84,8 +84,7 @@ indices must be integers, not 'str'`, `reading_order(blocks).split(...)` →
 Страница «на боку» (фото, повёрнутое на 90°): блоки вытянуты по вертикали —
 `ocr_upright()` замечает поворот по геометрии блоков и до-разворачивает
 изображение, выбирая из вариантов 90°/270° тот, где заголовок оказывается сверху.
-Перевёрнутые на 180° сканы не исправляются (дешёвого признака нет) — разверните
-файл заранее.
+Перевёрнутые на 180° сканы: если базовое чтение дало мусорные токены (`00°0` и т.п.), `_upright_rescue()` перечитывает страницу с подсказкой 180° и берёт вариант чище; при чистом, но перевёрнутом тексте без мусора порядок строк может остаться обратным — для матричных таблиц `table_columns.py` определяет `mirrored()` и разворачивает сам.
 
 **Матричная таблица (строки × столбцы контрагентов): числа — по координатам, не по порядку чтения.**
 Готовый разборщик — `python3 scripts/table_columns.py report.pdf --page 3`
