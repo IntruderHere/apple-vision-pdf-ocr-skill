@@ -2,7 +2,7 @@
 name: apple-vision-pdf-ocr
 display-name: Apple Vision PDF OCR
 description: OCR сканов PDF и картинок через Apple Vision (macOS).
-version: "1.8.3"
+version: "1.8.4"
 author: ivan
 license: MIT
 platforms: [macos]
@@ -273,10 +273,12 @@ indices must be integers, not 'str'`, `reading_order(blocks).split(...)` →
   спящий процесс после одного OCR + 14-й запуск CLI `vision_ocr.py` завис.
   Поэтому: не запускать OCR **параллельно из нескольких процессов**; зависший
   процесс убивать (`pkill -9 -f vision_ocr.py`) — пока он жив, следующие вызовы
-  Vision могут тоже вешаться. `selftest.py` спавнит CLI-подпроцессы уже после
-  того, как сам вызвал Vision, поэтому редкий зависание там — этот самый
-  кросс-процессный случай; при зависании убить дочерний `vision_ocr.py` и
-  повторить прогон.
+  Vision могут тоже вешаться.
+- `selftest.py` поэтому разделён на фазы: CLI-проверки (включая `table_columns.py`
+  и `vision_tables.py`) идут в отдельном процессе `--phase cli` **до** первого
+  in-process OCR родителя, а затем уже проверки библиотеки в родителе. Не
+  возвращайте CLI-вызовы внутрь основной фазы после OCR — это ловит
+  кросс-процессный дедлок Vision (selftest стал ещё и вдвое быстрее: ~14 с).
 - `CGPDFDocumentGetPage(doc, n)` — **нумерация страниц с 1** (n = номер страницы).
 - `CGContextScaleCTM` + `CGContextTranslateCTM` перед `CGContextDrawPDFPage`; фон —
   белый `CGContextSetRGBFillColor` + `CGContextFillRect`.

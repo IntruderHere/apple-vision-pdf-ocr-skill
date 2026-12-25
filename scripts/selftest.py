@@ -142,118 +142,16 @@ def build_fixtures(outdir):
     return paths
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument('--keep', action='store_true',
-                    help='keep the generated fixtures and print the path')
-    args = ap.parse_args()
+def run_cli_checks(paths, outdir):
+    """CLI-проверки, вызывающие Vision в отдельных процессах.
 
-    outdir = tempfile.mkdtemp(prefix='ocr_selftest_')
-    paths = build_fixtures(outdir)
-
-    # --- 1. текстовый слой: страница с настоящим текстом не идёт в Vision
-    pages = vision_ocr.ocr_pdf_pages(paths['text_pdf'])
-    check('текстовый PDF читается слоем', pages[0][1] == 'text', str(pages[0][1]))
-    check('текстовый PDF содержит текст', 'Всего к оплате' in pages[0][2])
-    check('текстовый слой без NBSP', '\u00a0' not in pages[0][2])
-
-    # --- 2. скан: OCR и порядок чтения (клетки строки склеены табом)
-    text = vision_ocr.ocr_pdf(paths['scan_pdf'])
-    check('скан распознан',
-          re.search(r'Всего к оплате\t.*6\s?200,00.*7\s?233,33', text) is not None,
-          text.replace('\n', ' / ')[:160])
-    check('порядок строк сверху вниз',
-          text.find('Всего к оплате') < text.find('Итого по смете'),
-          text.replace('\n', ' / ')[:160])
-    check('скан помечен как OCR-страница',
-          vision_ocr.ocr_pdf_pages(paths['scan_pdf'])[0][1] == 'blocks')
-
-    # --- 3. невидимый текстовый слой не отменяет OCR
-    wm_pages = vision_ocr.ocr_pdf_pages(paths['wm_pdf'])
-    check('страница со «штампом» уходит в OCR', wm_pages[0][1] == 'blocks',
-          f"kind={wm_pages[0][1]}")
-    check('штамп не подменяет содержимое',
-          'Всего к оплате' in vision_ocr.ocr_pdf(paths['wm_pdf']))
-
-    # --- 4. force_ocr и --pages
-    check('force_ocr игнорирует текстовый слой',
-          vision_ocr.ocr_pdf_pages(paths['text_pdf'], force_ocr=True)[0][1] == 'blocks')
-    check('_parse_pages: 2,4-5 из 6', vision_ocr._parse_pages('2,4-5', 6) == {2, 4, 5})
-    check('_parse_pages: клип по границам', vision_ocr._parse_pages('0-2,99', 6) == {1, 2})
-    check('_parse_pages: пустая строка = все страницы',
-          vision_ocr._parse_pages('', 4) == {1, 2, 3, 4})
-    try:
-        vision_ocr._parse_pages('5-2,a', 10)
-        bad_spec = False
-    except ValueError:
-        bad_spec = True
-    check('_parse_pages: мусор → ValueError', bad_spec)
-    try:
-        vision_ocr.vision_page(paths['scan_pdf'], 9)
-        oob = False
-    except Exception as e:  # noqa: BLE001
-        oob = 'does not exist' in str(e)
-    check('страница за границей → понятная ошибка', oob)
-
-    # --- 5. crop_ocr: регистр, отсутствие совпадений, строка целиком, retry
-    hits = vision_ocr.crop_ocr(paths['scan_pdf'], 0, 'всего к оплате')
-    check('crop_ocr не зависит от регистра', bool(hits), str(hits)[:120])
-    check('crop_ocr: пустой результат на мусоре',
-          vision_ocr.crop_ocr(paths['scan_pdf'], 0, 'нет такой строки') == [])
-    row_hits = vision_ocr.crop_ocr(paths['scan_pdf'], 0, 'Итого по смете', row=True)
-    check('crop_ocr(row=True) читает строку целиком',
-          bool(row_hits) and any('137' in line for line in row_hits[0][1]),
-          str(row_hits)[:160])
-    dense_hits = vision_ocr.crop_ocr(paths['dense_pdf'], 0, 'Строка 5')
-    check('crop_ocr находит мелкий текст (9 pt)', bool(dense_hits), str(dense_hits)[:120])
-
-    # --- 5b. многопоточный режим: ни одна страница не «теряется»
-    # (гонка инициализации Vision и пулы отдавали пустые страницы / SIGSEGV)
-    for trial in range(2):
-        many = vision_ocr.ocr_pdf_pages(paths['many_pdf'], workers=4)
-        lost = [no for no, kind, payload in many if kind != 'blocks' or not payload]
-        check(f'12 страниц в 4 потока, прогон {trial + 1}: пустых нет',
-              len(many) == 12 and not lost, f'страниц {len(many)}, пустые {lost}')
-
-    # --- 5c. страница «на боку»: текст читается, кроп не пустой
-    side_text = vision_ocr.ocr_pdf(paths['sideways_pdf'])
-    check('боковая страница: текст и порядок',
-          side_text.count('\n') >= 3 and 'Всего к оплате' in side_text,
-          side_text.replace('\n', ' / ')[:140])
-    side_crop = vision_ocr.crop_ocr(paths['sideways_pdf'], 0, 'Всего к оплате', row=True)
-    check('боковая страница: кроп строки не пустой',
-          bool(side_crop) and bool(side_crop[0][1]), str(side_crop)[:120])
-
-    # --- 5d. невидимый/белый текст не считается содержимым страницы
-    hidden_pages = vision_ocr.ocr_pdf_pages(paths['hidden_pdf'])
-    hidden_text = vision_ocr.ocr_pdf(paths['hidden_pdf'])
-    check('opacity 0 / белый текст: страница уходит в OCR',
-          hidden_pages[0][1] == 'blocks', hidden_pages[0][1])
-    check('opacity 0 / белый текст: штамп не в выдаче',
-          'Сформировано' not in hidden_text and 'Всего к оплате' in hidden_text,
-          hidden_text.replace('\n', ' / ')[:140])
-
-    # --- 5e. текстовая страница: порядок чтения как у OCR, клетки через таб
-    layer_lines = vision_ocr.ocr_pdf(paths['layer_table_pdf']).splitlines()
-    check('текстовый слой: строки сверху вниз',
-          layer_lines[1:2] == ['--- page 1 ---'] or
-          layer_lines.index('Наименование\tСумма') < layer_lines.index('Итого\t137 503,38'),
-          ' / '.join(layer_lines[:5]))
-    check('текстовый слой: клетки склеены табом',
-          any('\t' in line for line in layer_lines), ' / '.join(layer_lines[:5]))
-
-    # --- 5f. fallback-рендер (Quartz не читает страницу) не даёт пустую страницу
-    fb_img = vision_ocr._pdf_page_cgimage_fitz(paths['scan_pdf'], 0, 150)
-    check('fallback-рендер читается Vision', len(vision_ocr.vision_blocks(fb_img)) > 0)
-
-    # --- 6. vision_blocks: геометрия и уверенность
-    blocks = vision_ocr.vision_blocks(vision_ocr.pdf_page_cgimage(paths['scan_pdf'], 0, 150))
-    ok_box = all(0.0 <= b['x'] <= 1.0 and 0.0 <= b['y'] <= 1.0
-                 and b['w'] > 0 and b['h'] > 0 for b in blocks)
-    check('vision_blocks: bbox в 0..1', ok_box and bool(blocks))
-    check('vision_blocks: confidence присутствует',
-          all(0.0 <= b['confidence'] <= 1.0 for b in blocks))
-
+    Должны выполняться ДО первого in-process вызова Vision: если процесс-родитель
+    уже инициализировал Vision (даже потом простаивает), дочерний CLI иногда
+    навсегда встаёт в дедлок Apple Vision (VNCRImageReaderDetector /
+    dispatch_semaphore_wait). Поэтому main() запускает эту фазу отдельным
+    процессом до своих Vision-проверок.
+    """
+    font = mts._font()
     # --- 7. CLI: таблица по метке и JSON
     row = subprocess.run(
         [sys.executable, os.path.join(_HERE, 'vision_table_row.py'),
@@ -429,6 +327,152 @@ def main():
               and 'Альфа' in vtext and '3 500,00' in vtext and 'ИТОГО' in vtext,
               f"engine={vdata.get('engine')} tables={len(vt)} "
               f"stderr={tv.stderr.strip()[-80:]}")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument('--keep', action='store_true',
+                    help='keep the generated fixtures and print the path')
+    ap.add_argument('--phase', choices=['main', 'cli'], default='main',
+                    help=argparse.SUPPRESS)
+    ap.add_argument('--outdir', default=None, help=argparse.SUPPRESS)
+    args = ap.parse_args()
+
+    if args.phase == 'cli':
+        outdir = args.outdir or tempfile.mkdtemp(prefix='ocr_selftest_cli_')
+        paths = build_fixtures(outdir)
+        run_cli_checks(paths, outdir)
+        if not args.outdir:
+            shutil.rmtree(outdir, ignore_errors=True)
+        return 1 if FAILED else 0
+
+    outdir = args.outdir or tempfile.mkdtemp(prefix='ocr_selftest_')
+    paths = build_fixtures(outdir)
+
+    # CLI-проверки — в отдельном процессе ДО любого своего вызова Vision
+    # (иначе дочерний CLI рискует попасть в кросс-процессный дедлок Vision).
+    try:
+        cli_phase = subprocess.run(
+            [sys.executable, os.path.abspath(__file__), '--phase', 'cli',
+             '--outdir', outdir],
+            capture_output=True, text=True, timeout=900)
+        c_out = cli_phase.stdout or ''
+        c_err = cli_phase.stderr or ''
+        c_rc = cli_phase.returncode
+    except subprocess.TimeoutExpired:
+        c_out, c_err, c_rc = '', 'timeout 900s', -1
+    if c_out:
+        sys.stdout.write(c_out)
+        sys.stdout.flush()
+    for line in c_out.splitlines():
+        if line.startswith('FAIL  '):
+            FAILED.append(line[6:].split(' — ')[0].strip())
+    if c_rc != 0 and not any(l.startswith('FAIL  ') for l in c_out.splitlines()):
+        FAILED.append(f'CLI-фаза не завершилась (код {c_rc}): {c_err[-120:]}')
+    font = mts._font()
+
+    # --- 1. текстовый слой: страница с настоящим текстом не идёт в Vision
+    pages = vision_ocr.ocr_pdf_pages(paths['text_pdf'])
+    check('текстовый PDF читается слоем', pages[0][1] == 'text', str(pages[0][1]))
+    check('текстовый PDF содержит текст', 'Всего к оплате' in pages[0][2])
+    check('текстовый слой без NBSP', '\u00a0' not in pages[0][2])
+
+    # --- 2. скан: OCR и порядок чтения (клетки строки склеены табом)
+    text = vision_ocr.ocr_pdf(paths['scan_pdf'])
+    check('скан распознан',
+          re.search(r'Всего к оплате\t.*6\s?200,00.*7\s?233,33', text) is not None,
+          text.replace('\n', ' / ')[:160])
+    check('порядок строк сверху вниз',
+          text.find('Всего к оплате') < text.find('Итого по смете'),
+          text.replace('\n', ' / ')[:160])
+    check('скан помечен как OCR-страница',
+          vision_ocr.ocr_pdf_pages(paths['scan_pdf'])[0][1] == 'blocks')
+
+    # --- 3. невидимый текстовый слой не отменяет OCR
+    wm_pages = vision_ocr.ocr_pdf_pages(paths['wm_pdf'])
+    check('страница со «штампом» уходит в OCR', wm_pages[0][1] == 'blocks',
+          f"kind={wm_pages[0][1]}")
+    check('штамп не подменяет содержимое',
+          'Всего к оплате' in vision_ocr.ocr_pdf(paths['wm_pdf']))
+
+    # --- 4. force_ocr и --pages
+    check('force_ocr игнорирует текстовый слой',
+          vision_ocr.ocr_pdf_pages(paths['text_pdf'], force_ocr=True)[0][1] == 'blocks')
+    check('_parse_pages: 2,4-5 из 6', vision_ocr._parse_pages('2,4-5', 6) == {2, 4, 5})
+    check('_parse_pages: клип по границам', vision_ocr._parse_pages('0-2,99', 6) == {1, 2})
+    check('_parse_pages: пустая строка = все страницы',
+          vision_ocr._parse_pages('', 4) == {1, 2, 3, 4})
+    try:
+        vision_ocr._parse_pages('5-2,a', 10)
+        bad_spec = False
+    except ValueError:
+        bad_spec = True
+    check('_parse_pages: мусор → ValueError', bad_spec)
+    try:
+        vision_ocr.vision_page(paths['scan_pdf'], 9)
+        oob = False
+    except Exception as e:  # noqa: BLE001
+        oob = 'does not exist' in str(e)
+    check('страница за границей → понятная ошибка', oob)
+
+    # --- 5. crop_ocr: регистр, отсутствие совпадений, строка целиком, retry
+    hits = vision_ocr.crop_ocr(paths['scan_pdf'], 0, 'всего к оплате')
+    check('crop_ocr не зависит от регистра', bool(hits), str(hits)[:120])
+    check('crop_ocr: пустой результат на мусоре',
+          vision_ocr.crop_ocr(paths['scan_pdf'], 0, 'нет такой строки') == [])
+    row_hits = vision_ocr.crop_ocr(paths['scan_pdf'], 0, 'Итого по смете', row=True)
+    check('crop_ocr(row=True) читает строку целиком',
+          bool(row_hits) and any('137' in line for line in row_hits[0][1]),
+          str(row_hits)[:160])
+    dense_hits = vision_ocr.crop_ocr(paths['dense_pdf'], 0, 'Строка 5')
+    check('crop_ocr находит мелкий текст (9 pt)', bool(dense_hits), str(dense_hits)[:120])
+
+    # --- 5b. многопоточный режим: ни одна страница не «теряется»
+    # (гонка инициализации Vision и пулы отдавали пустые страницы / SIGSEGV)
+    for trial in range(2):
+        many = vision_ocr.ocr_pdf_pages(paths['many_pdf'], workers=4)
+        lost = [no for no, kind, payload in many if kind != 'blocks' or not payload]
+        check(f'12 страниц в 4 потока, прогон {trial + 1}: пустых нет',
+              len(many) == 12 and not lost, f'страниц {len(many)}, пустые {lost}')
+
+    # --- 5c. страница «на боку»: текст читается, кроп не пустой
+    side_text = vision_ocr.ocr_pdf(paths['sideways_pdf'])
+    check('боковая страница: текст и порядок',
+          side_text.count('\n') >= 3 and 'Всего к оплате' in side_text,
+          side_text.replace('\n', ' / ')[:140])
+    side_crop = vision_ocr.crop_ocr(paths['sideways_pdf'], 0, 'Всего к оплате', row=True)
+    check('боковая страница: кроп строки не пустой',
+          bool(side_crop) and bool(side_crop[0][1]), str(side_crop)[:120])
+
+    # --- 5d. невидимый/белый текст не считается содержимым страницы
+    hidden_pages = vision_ocr.ocr_pdf_pages(paths['hidden_pdf'])
+    hidden_text = vision_ocr.ocr_pdf(paths['hidden_pdf'])
+    check('opacity 0 / белый текст: страница уходит в OCR',
+          hidden_pages[0][1] == 'blocks', hidden_pages[0][1])
+    check('opacity 0 / белый текст: штамп не в выдаче',
+          'Сформировано' not in hidden_text and 'Всего к оплате' in hidden_text,
+          hidden_text.replace('\n', ' / ')[:140])
+
+    # --- 5e. текстовая страница: порядок чтения как у OCR, клетки через таб
+    layer_lines = vision_ocr.ocr_pdf(paths['layer_table_pdf']).splitlines()
+    check('текстовый слой: строки сверху вниз',
+          layer_lines[1:2] == ['--- page 1 ---'] or
+          layer_lines.index('Наименование\tСумма') < layer_lines.index('Итого\t137 503,38'),
+          ' / '.join(layer_lines[:5]))
+    check('текстовый слой: клетки склеены табом',
+          any('\t' in line for line in layer_lines), ' / '.join(layer_lines[:5]))
+
+    # --- 5f. fallback-рендер (Quartz не читает страницу) не даёт пустую страницу
+    fb_img = vision_ocr._pdf_page_cgimage_fitz(paths['scan_pdf'], 0, 150)
+    check('fallback-рендер читается Vision', len(vision_ocr.vision_blocks(fb_img)) > 0)
+
+    # --- 6. vision_blocks: геометрия и уверенность
+    blocks = vision_ocr.vision_blocks(vision_ocr.pdf_page_cgimage(paths['scan_pdf'], 0, 150))
+    ok_box = all(0.0 <= b['x'] <= 1.0 and 0.0 <= b['y'] <= 1.0
+                 and b['w'] > 0 and b['h'] > 0 for b in blocks)
+    check('vision_blocks: bbox в 0..1', ok_box and bool(blocks))
+    check('vision_blocks: confidence присутствует',
+          all(0.0 <= b['confidence'] <= 1.0 for b in blocks))
 
     # --- 10. нормализация чисел и контрольные суммы реквизитов
     check('normalize: 746 703.08 → 746 703,08, даты не тронуты',
